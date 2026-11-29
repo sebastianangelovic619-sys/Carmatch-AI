@@ -1,49 +1,30 @@
+
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v42
+   CARMATCH AI — BACKEND v43
    Kompatibilita: frontend app.js v21
    Endpoint: POST /api/search
    package.json: { "type": "module" }
 
-   OPRAVY v42:
-   - Groq 429 už neopakuje požiadavku po svojvoľných 3 sekundách;
-     pri rate limite sa okamžite presunie na OpenRouter.
-   - Groq retry-after a reset informácie sa zaznamenajú do diagnostiky.
-   - Finálny prompt je úspornejší: menšie úryvky, menší počet zdrojov,
-     stručnejšie inštrukcie a nižší výstupný rozpočet.
-   - OpenRouter používa overené bezplatné modely so Structured Outputs;
-     Nemotron má vypnuté reasoning tokeny, aby zostal priestor na JSON.
-   - OpenRouter fallback pokračuje aj po prázdnom alebo skrátenom výstupe.
-   - Skrátený JSON sa nikdy nepoužije ako platný výsledok.
-   - Diagnostika uvádza model, finish_reason a spotrebu tokenov bez API kľúčov.
-   - Finálne údaje sú rozdelené do troch pevných slotov vehicle1/2/3;
-     AI už nemôže zmeniť poradie, vynechať vozidlo ani duplikovať identitu.
-   - Identitu značky a modelu dopĺňa výhradne backend z kandidáta.
-   - Rok začiatku výroby sa nikdy nepovažuje za modelový rok.
-   - Budúce renderované/špekulatívne generácie sa nepoužijú ako dôkaz.
-   - Neoverená generácia/rok/technický údaj sa zobrazí ako neoverený;
-     nezhodí celé vyhľadávanie, ak nejde o povinný filter.
-   - Zdroje a následné kontroly majú obmedzenú súbežnosť kvôli 429 limitom.
-   - Chýbajúca fotografia nezhodí správne overené vozidlá; vráti sa stav bez fotky.
-   - Presná zhoda celého názvu modelu; odvodené verzie (napr. Q5 L) sa
-     už nezamieňajú so základným modelom (Q5).
-   - Všeobecná doména .com sama osebe nedokazuje európsku ponuku. Aktuálnosť
-     sa opiera o oficiálne európske domény alebo výslovne lokalizované stránky.
-   - Historické roky a archívne modelové záznamy nemajú prednosť pred
-     dôkazom aktuálnej ponuky; pri nedostatku dôkazu sa použije existujúci
-     kontrolovaný náhradný výber kandidátov.
-   - Fotografia môže byť použitá aj bez potvrdenej generácie/modelového roka,
-     ak je kandidát overený pre Európu a titulok obrázka presne identifikuje
-     značku a celý model. Známa generácia alebo rok však musia súhlasiť.
-   - Zachované: Supabase Auth, denná kvóta/refund, 3 vozidlá, fotografie,
-     Serper/Tavily a kompatibilita app.js v21.
-   - Mercedes a Mercedes-Benz sa normalizujú na rovnakú oficiálnu značku;
-  - Aktuálnosť vyžaduje modelovo špecifickú oficiálnu európsku stránku; všeobecný konfigurátor nestačí;
-  - Vyhľadávanie používa cielené európske domény podľa značky;
-  - Kandidáti sa kontrolujú podľa aktuálnej európskej ponuky; pri nepreukázanom modeli sa raz automaticky vyberú náhradní kandidáti.
-   - Presné označenia variantov (napr. Q5 L) sa nesmú zhodovať s obyčajným Q5.
-   - Fotografie bez potvrdenej generácie sa prijmú iba z oficiálnej stránky výrobcu aktuálneho modelu alebo s jasným dôkazom modelového roka; inak sa nezobrazia.
+   OPRAVY v43:
+   - Opel Zafira-e Life sa normalizuje na aktuálny názov
+     Opel Zafira Electric ešte pred vyhľadávaním a overovaním.
+   - Vyhľadávanie aktuálnej ponuky používa cielené európske
+     domény a samostatne hľadá aj dôkazy o ukončení predaja.
+   - Pridaná podpora lokalizovaných výrazov pre aktuálnu ponuku:
+     konfigurieren, bestellbar, konfigurator, nakonfigurovať atď.
+   - Oficiálna stránka s presným modelom a konfigurátorom/cenou
+     môže potvrdiť aktuálnu ponuku aj bez anglického slovného
+     spojenia "currently available".
+   - Oficiálne dôkazy o ukončení predaja majú pri triedení zdrojov
+     prednosť, aby sa nestratili v limite zdrojov.
+   - Starý model už neprejde iba na základe starej produktovej
+     stránky, ak výrobca uvádza, že sa ako nový nepredáva.
+   - Slovo "successor" už automaticky neblokuje zdroj; môže byť
+     dôležité pri identifikácii nástupníckeho modelu.
+   - Zachované všetky bezpečnostné kontroly, limity, refund,
+     AI provideri, technická validácia a fotografia.
    ============================================================ */
 
 const DAILY_LIMIT = 5;
@@ -554,8 +535,6 @@ const FINAL_CAR_DATA_SCHEMA = {
   additionalProperties: false
 };
 
-// Kľúče vehicle1/2/3 sú pevne naviazané na kandidátov v rovnakom poradí.
-// Schéma zámerne neobsahuje brand/model/name; tieto hodnoty nikdy negeneruje AI.
 const FINAL_SCHEMA = {
   type: "object",
   properties: {
@@ -659,8 +638,6 @@ async function callChat(provider, apiKey, model, prompt, maxOutputTokens, schema
     body.max_tokens = maxOutputTokens;
     body.provider = { require_parameters: true };
     body.plugins = [{ id: "response-healing" }];
-    // Nemotron 3.5 Super VL používa reasoning predvolene. Vypnutie reasoning
-    // ponechá výstupný rozpočet na JSON a znižuje riziko finish_reason=length.
     if (/^nvidia\/nemotron-3\.5-super-vl(?::free)?$/i.test(model)) {
       body.reasoning = { enabled: false };
     }
@@ -724,8 +701,6 @@ async function callChatWithRecovery(provider, apiKey, model, prompt, maxOutputTo
   try {
     return await callChat(provider, apiKey, model, prompt, maxOutputTokens, schema, schemaName);
   } catch (error) {
-    // Pri Groq 429 sa neopakuje tá istá organizácia. V logu bolo potvrdené,
-    // že reset bol 11,8 s; opakovanie po 3 s iba míňalo čas a ďalšiu požiadavku.
     if (provider === "groq" && isRateLimitError(error)) {
       error.retryWaitSeconds = Number(error.retryAfter) || parseProviderWaitSeconds(error.message) || null;
       console.warn("CARMATCH AI: Groq rate limit; skipping same-organization retry and switching provider.", {
@@ -735,8 +710,6 @@ async function callChatWithRecovery(provider, apiKey, model, prompt, maxOutputTo
       throw error;
     }
 
-    // Len jedna kontrolovaná obnova výstupu. Pri reasoning modeli je prvý
-    // pokus už bez reasoning; pri druhom pokuse sa zvýši výstupný limit.
     if (provider !== "groq" && error?.code === "AI_OUTPUT_TRUNCATED" && maxOutputTokens < MAX_AI_OUTPUT_TOKENS) {
       const increased = Math.min(MAX_AI_OUTPUT_TOKENS, Math.max(maxOutputTokens + 400, Math.ceil(maxOutputTokens * 1.35)));
       console.warn(`CARMATCH AI: ${provider} ${model} output truncated; one bounded retry with ${increased} output tokens.`);
@@ -747,8 +720,6 @@ async function callChatWithRecovery(provider, apiKey, model, prompt, maxOutputTo
 }
 
 function allowedOpenRouterModels() {
-  // V poradí sú konkrétne bezplatné endpointy, ktoré deklarujú JSON Schema.
-  // Dynamický router je posledný fallback a vyberá model podľa podporovaných parametrov.
   return [
     "nvidia/nemotron-3.5-super-vl:free",
     "baidu/ernie-5.5-flash-preview:free",
@@ -829,30 +800,17 @@ async function generateAI(prompt, options = {}) {
 function candidatePrompt(input, sources, excludedCandidates = []) {
   const sourceText = sources.map(s => `${s.id} | ${s.title}\n${cleanString(s.snippet, 650)}\nURL: ${s.url}`).join("\n\n");
   const currentYear = new Date().getUTCFullYear();
-  const excludedText = excludedCandidates.length ? `\nModely odmietnuté pre nedostatočný dôkaz aktuálnej európskej ponuky; NESMIEŠ ich znovu vybrať: ${excludedCandidates.join("; ")}.\n` : "";
+  const excludedText = excludedCandidates.length
+    ? `\nModely odmietnuté pre nedostatočný dôkaz aktuálnej európskej ponuky; NESMIEŠ ich znovu vybrať: ${excludedCandidates.join("; ")}.\n`
+    : "";
   return `Vyber presne TRI navzájom odlišné sériové automobily, ktoré najlepšie spĺňajú zadanie a sú relevantné pre aktuálny európsky/slovenský trh. Vráť iba JSON podľa schémy.\n` +
     `Dátum: ${new Date().toISOString().slice(0, 10)} (aktuálny rok ${currentYear}).\n` +
     `Požiadavka: ${input.naturalLanguage || "Používateľ zadal iba filtre."}\nFiltre: ${JSON.stringify(input.filters)}\n` +
     `Všeobecné webové podklady (nie sú automatickým dôkazom parametrov konkrétneho auta):\n${sourceText || "Žiadne."}\n` + excludedText +
-    "Pravidlá: vyber iba reálne sériové modely s aktuálnou európskou/slovenskou ponukou. Každý model musí mať presnú zhodu s európskou verziou na oficiálnom webe výrobcu; všeobecná globálna stránka .com, starý cenník, archívna stránka ani ponuka mimo Európy nestačia. Nerekomenduj koncepty, prototypy, ukončené modely, iba pripravované nástupnícke generácie ani regionálne verzie pre Čínu/USA/Austráliu, ktoré sa nepredávajú v Európe. Nezamieňaj odvodené verzie a dlhé rázvory (napr. označenie L) s bežným modelom. Rešpektuj filtre a vylúčené značky. Vyber tri rôzne modely bez duplicít. Používaj kanonické názvy značiek (Mercedes-Benz, Volkswagen, DS Automobiles, Land Rover; nie iba Mercedes alebo VW). Uveď iba presnú značku a model, bez technických údajov, ceny, generácie a roku. Ak si nie si istý aktuálnou dostupnosťou v Európe, zvoľ iný lepšie doložený model. Bez textu mimo JSON.";
+    "Pravidlá: vyber iba reálne sériové modely s aktuálnou európskou/slovenskou ponukou. Každý model musí mať presnú zhodu s európskou verziou na oficiálnom webe výrobcu; všeobecná globálna stránka .com, starý cenník, archívna stránka ani ponuka mimo Európy nestačia. Nerekomenduj koncepty, prototypy, ukončené modely, iba pripravované nástupnícke generácie ani regionálne verzie pre Čínu/USA/Austráliu, ktoré sa nepredávajú v Európe. Nezamieňaj odvodené verzie a dlhé rázvory (napr. označenie L) s bežným modelom. Rešpektuj filtre a vylúčené značky. Vyber tri rôzne modely bez duplicít. Používaj kanonické názvy značiek (Mercedes-Benz, Volkswagen, DS Automobiles, Land Rover; nie iba Mercedes alebo VW). Pri Opli uprednostni aktuálne obchodné označenie modelu uvedené na oficiálnej európskej stránke. Uveď iba presnú značku a model, bez technických údajov, ceny, generácie a roku. Ak si nie si istý aktuálnou dostupnosťou v Európe, zvoľ iný lepšie doložený model. Bez textu mimo JSON.";
 }
 
-function modelResearchQueries(candidate) {
-  const brand = cleanString(candidate.brand, 80);
-  const model = cleanString(candidate.model, 100);
-  const currentYear = new Date().getUTCFullYear();
-  const nextYear = currentYear + 1;
-  const domains = europeanOfficialSearchSites(brand);
-  const siteQuery = domains.length
-    ? `(${domains.map(domain => `site:${domain}`).join(" OR ")}) `
-    : "";
-  return [
-    { type: "current-market-eu", deep: false, query: `${siteQuery}"${brand}" "${model}" current model available to order configure official Europe ${currentYear} ${nextYear}` },
-    { type: "technical-specifications", deep: true, query: `"${brand}" "${model}" official European technical specifications power kW drivetrain boot capacity seats WLTP` },
-    { type: "generation-and-model-year", deep: false, query: `"${brand}" "${model}" official current generation chassis code model year ${currentYear} ${nextYear} Europe` },
-    { type: "market-price", deep: false, query: `${siteQuery}"${brand}" "${model}" official price list EUR Europe ${currentYear} ${nextYear}` }
-  ];
-}
+/* ---------------------------- BRAND / MODEL NORMALIZATION ---------------------------- */
 
 function canonicalizeBrand(brand) {
   const value = cleanString(brand, 80);
@@ -862,6 +820,25 @@ function canonicalizeBrand(brand) {
   if (key === "landrover") return "Land Rover";
   if (key === "ds") return "DS Automobiles";
   return value;
+}
+
+function canonicalizeCurrentModelName(brand, value) {
+  const model = cleanString(value, 100);
+  const brandKey = normalized(brand);
+  const modelKey = normalized(model);
+
+  if (
+    brandKey === "opel" &&
+    [
+      "zafira e life",
+      "zafira life electric",
+      "zafira e life electric"
+    ].includes(modelKey)
+  ) {
+    return "Zafira Electric";
+  }
+
+  return model;
 }
 
 function europeanOfficialSearchSites(brand) {
@@ -897,14 +874,62 @@ function europeanOfficialSearchSites(brand) {
   return sites[key] || [];
 }
 
+/* ---------------------------- MODEL SOURCE QUERIES ---------------------------- */
+
+function modelResearchQueries(candidate) {
+  const brand = cleanString(candidate.brand, 80);
+  const model = cleanString(candidate.model, 100);
+  const currentYear = new Date().getUTCFullYear();
+  const nextYear = currentYear + 1;
+
+  const domains = europeanOfficialSearchSites(brand);
+  const siteQuery = domains.length
+    ? `(${domains.map(domain => `site:${domain}`).join(" OR ")}) `
+    : "";
+
+  return [
+    {
+      type: "current-market-eu",
+      deep: true,
+      query: `${siteQuery}"${brand}" "${model}" available to order currently on sale configure official Europe ${currentYear} ${nextYear}`
+    },
+    {
+      type: "technical-specifications",
+      deep: true,
+      query: `"${brand}" "${model}" official European technical specifications power kW drivetrain boot capacity seats WLTP`
+    },
+    {
+      type: "generation-and-model-year",
+      deep: false,
+      query: `"${brand}" "${model}" official current generation chassis code model year ${currentYear} ${nextYear} Europe`
+    },
+    {
+      type: "market-price",
+      deep: false,
+      query: `${siteQuery}"${brand}" "${model}" official price list EUR Europe ${currentYear} ${nextYear}`
+    },
+    {
+      type: "current-market-status",
+      deep: false,
+      query: `${siteQuery}"${brand}" "${model}" ("no longer available as a new car" OR "no longer available to order" OR discontinued OR "replaced by") Europe`
+    }
+  ];
+}
+
 function brandAliases(brand) {
   const key = normalized(brand);
   const aliases = {
     "mercedes benz": ["mercedes benz", "mercedes"],
-    "mercedes": ["mercedes", "mercedes benz"], "land rover": ["land rover", "landrover"],
-    "alfa romeo": ["alfa romeo"], "aston martin": ["aston martin"], "rolls royce": ["rolls royce", "rolls-royce"],
-    "volkswagen": ["volkswagen", "vw"], "vw": ["vw", "volkswagen"], "ds automobiles": ["ds automobiles", "ds"],
-    "citroen": ["citroen", "citroën"], "skoda": ["skoda", "škoda"]
+    "mercedes": ["mercedes", "mercedes benz"],
+    "land rover": ["land rover", "landrover"],
+    "alfa romeo": ["alfa romeo"],
+    "aston martin": ["aston martin"],
+    "rolls royce": ["rolls royce", "rolls-royce"],
+    "volkswagen": ["volkswagen", "vw"],
+    "vw": ["vw", "volkswagen"],
+    "ds automobiles": ["ds automobiles", "ds"],
+    "citroen": ["citroen", "citroën"],
+    "skoda": ["skoda", "škoda"]
   };
   return aliases[key] || [key];
 }
@@ -927,10 +952,9 @@ function modelMatchesText(model, text) {
   const modelNorm = normalized(model);
   const hayNorm = normalized(text);
   if (!modelNorm || !hayNorm) return false;
-  // The complete contiguous model designation is required. In particular,
-  // Q5 L must not match Q5. A compact official spelling such as Q5L is allowed
-  // only when the complete compact designation is present as its own token.
+
   if (` ${hayNorm} `.includes(` ${modelNorm} `)) return true;
+
   const parts = modelNorm.split(" ").filter(Boolean);
   if (parts.length > 1 && parts[parts.length - 1].length === 1) {
     const compact = parts.join("");
@@ -949,9 +973,29 @@ function sourceHost(source) {
   catch (_) { return ""; }
 }
 
+/* ---------------------------- SOURCE STATUS DETECTION ---------------------------- */
+
+function hasCurrentSalePhrase(value) {
+  const text = normalized(value);
+
+  return /\b(?:currently available|currently on sale|still on sale|available to order|order now|configure now|in stock|available now|bestellbar|jetzt bestellbar|jetzt bestellen|konfigurieren|konfigurator|konfigurierbar|konfigurovat|nakonfigurovat|objednat|na objednavku|mozno objednat|v ponuke|skladom|disponible a la commande|disponible maintenant|en vente|configurer|configurateur|configurar|disponible para pedidos|en stock|ordinabile|configura|disponibile|disponibile all ordine|disponibile per l ordine)\b/.test(text);
+}
+
+function mentionsEuropeanMarket(value) {
+  const text = normalized(value);
+
+  return /\b(?:europe|european market|european union|eu market|germany|deutschland|german market|austria|osterreich|slovakia|slovensko|slovak republic|czechia|czech republic|cesko|france|frankreich|italy|italien|italia|spain|espana|netherlands|niederlande|belgium|belgien|poland|polska|ireland|united kingdom|great britain|uk market|sweden|switzerland|schweiz|norway|denmark|finland|portugal|romania|hungary|croatia|slovenia|bulgaria|greece)\b/.test(text);
+}
+
+function isExplicitModelUnavailable(value) {
+  const text = normalized(value);
+
+  return /\b(?:no longer available as a new car|not available as a new car|no longer sold as a new car|no longer available to order|not available to order|no longer on sale|not currently on sale|discontinued|out of production|production ended|end of production|ended production|withdrawn from sale|ceased production|replaced by its successor|replaced by the new|only available used|available only used|approved used only|not part of the current lineup|not in the current model range|not mehr als neuwagen erhaltlich|nicht mehr als neuwagen erhaltlich|nicht mehr bestellbar|nicht mehr verfugbar|uz nie je dostupny ako nove vozidlo|uz sa nepredava ako nove vozidlo|nie je dostupny ako nove vozidlo|uz nie je v ponuke|vyradeny z ponuky|ukoncena vyroba|ukonceny predaj)\b/.test(text);
+}
+
 function isSpeculativeSource(source) {
   const text = normalized(`${source?.title || ""} ${source?.snippet || ""}`);
-  return /\b(render|rendering|rendered|spy shot|spy shots|spyshot|artist impression|independent artist|imagined|unofficial|rumour|rumor|rumored|rendering shows|could look|might look|expected redesign|future generation|future model|next gen|next generation|upcoming|spied|test mule|successor|will debut|concept car|digital illustration|fan made)\b/.test(text);
+  return /\b(render|rendering|rendered|spy shot|spy shots|spyshot|artist impression|independent artist|imagined|unofficial|rumour|rumor|rumored|rendering shows|could look|might look|expected redesign|future generation|future model|next gen|next generation|upcoming|spied|test mule|will debut|concept car|digital illustration|fan made)\b/.test(text);
 }
 
 function isLowTrustSource(source) {
@@ -1005,76 +1049,153 @@ function isOfficialManufacturerSource(brand, source) {
 
 function isEuropeanManufacturerSource(brand, source) {
   if (!isOfficialManufacturerSource(brand, source)) return false;
+
   let url;
-  try { url = new URL(source?.url || ""); } catch (_) { return false; }
+  try { url = new URL(source?.url || ""); }
+  catch (_) { return false; }
+
   const host = url.hostname.toLowerCase().replace(/^www\./, "");
-  // Block clearly non-European market domains before checking locale.
-  if (/\.(?:com\.my|com\.au|com\.cn|cn|co\.jp|co\.kr|co\.in|com\.us)$/.test(host)) return false;
-  const europeanDomain = /\.(?:eu|at|be|bg|hr|cy|cz|dk|ee|fi|fr|de|gr|hu|ie|it|lv|lt|lu|mt|nl|pl|pt|ro|sk|si|es|se|uk|gb|ch|no|is)$/.test(host) || /\.co\.uk$/.test(host);
-  const localizedPath = /\/(?:sk|cz|de|fr|it|es|pl|nl|be|at|ie|pt|se|no|dk|fi|hu|ro|hr|si|bg|gr|uk|gb|ch)(?:[-_][a-z]{2})?(?:\/|$)|\/(?:[a-z]{2}[-_](?:eu|gb|ie|sk|cz|de|fr|it|es|pl|nl|be|at|ch|se|no|dk|fi|pt|hu|ro|gr|hr|si|bg))(?:\/|$)/i.test(url.pathname);
-  // Bare .com is global, not proof of an EU offer. It counts only when the
-  // actual URL explicitly enters a European country/language section.
-  return europeanDomain || localizedPath;
+
+  if (/\.(?:com\.my|com\.au|com\.cn|cn|co\.jp|co\.kr|co\.in|com\.us)$/.test(host)) {
+    return false;
+  }
+
+  const europeanDomain =
+    /\.(?:eu|at|be|bg|hr|cy|cz|dk|ee|fi|fr|de|gr|hu|ie|it|lv|lt|lu|mt|nl|pl|pt|ro|sk|si|es|se|uk|gb|ch|no|is)$/.test(host) ||
+    /\.co\.uk$/.test(host);
+
+  const localizedPath =
+    /\/(?:sk|cz|de|fr|it|es|pl|nl|be|at|ie|pt|se|no|dk|fi|hu|ro|hr|si|bg|gr|uk|gb|ch)(?:[-_][a-z]{2})?(?:\/|$)|\/(?:[a-z]{2}[-_](?:eu|gb|ie|sk|cz|de|fr|it|es|pl|nl|be|at|ch|se|no|dk|fi|pt|hu|ro|gr|hr|si|bg))(?:\/|$)/i.test(url.pathname);
+
+  // Globálna doména výrobcu môže potvrdiť Európu len vtedy,
+  // ak priamo uvádza európsku krajinu/región a aktuálnu ponuku.
+  const content = `${source?.title || ""} ${source?.snippet || ""}`;
+  const explicitEuropeanOffer =
+    hasCurrentSalePhrase(content) &&
+    mentionsEuropeanMarket(content);
+
+  return europeanDomain || localizedPath || explicitEuropeanOffer;
 }
 
 function isCurrentModelEvidence(brand, source, model) {
-  if (!source || !model || !isTrustedVehicleSource(brand, source) || !isOfficialManufacturerSource(brand, source) || !isEuropeanManufacturerSource(brand, source)) return false;
+  if (
+    !source ||
+    !model ||
+    !isTrustedVehicleSource(brand, source) ||
+    !isOfficialManufacturerSource(brand, source) ||
+    !isEuropeanManufacturerSource(brand, source)
+  ) {
+    return false;
+  }
+
   const title = cleanString(source?.title || "", 300);
   const text = normalized(`${title} ${source?.snippet || ""}`);
+
   let url;
-  try { url = new URL(source?.url || ""); } catch (_) { return false; }
+  try { url = new URL(source?.url || ""); }
+  catch (_) { return false; }
+
   const hostAndUrl = `${sourceHost(source)} ${url.pathname}`.toLowerCase();
 
-  // Dôkaz musí pomenovať presný model v titulku alebo produktovej URL.
-  // Všeobecný konfigurátor značky ani snippet, ktorý iba spomína model, nestačí.
   const exactModelInTitle = modelMatchesText(model, title);
-  const exactModelInPath = modelMatchesText(model, url.pathname.replace(/[\/_-]+/g, " "));
+  const exactModelInPath = modelMatchesText(
+    model,
+    url.pathname.replace(/[\/_-]+/g, " ")
+  );
+
   if (!exactModelInTitle && !exactModelInPath) return false;
 
-  if (/\b(discontinued|no longer available|out of production|production ended|end of production|ended production|replaced by its successor|withdrawn from sale|ceased production)\b/.test(text)) return false;
-  if (/newsroom|press|media|motorsport|heritage|classic|archive|used-cars|\.pdf(?:$|[?#])/.test(hostAndUrl)) return false;
+  // Výslovný dôkaz ukončenia predaja má prednosť pred starým cenníkom
+  // alebo archívnou produktovou stránkou.
+  if (isExplicitModelUnavailable(text)) return false;
+
+  const explicitSale = hasCurrentSalePhrase(text);
+  const explicitEuropeanSaleRelease =
+    explicitSale && mentionsEuropeanMarket(text);
+
+  const mediaOrArchive =
+    /newsroom|press|media|motorsport|heritage|classic|archive|used-cars|\.pdf(?:$|[?#])/.test(hostAndUrl);
+
+  // Tlačová správa je prípustná len pri konkrétnej európskej krajine
+  // a jasnom dôkaze aktuálneho objednávania alebo konfigurácie.
+  if (mediaOrArchive && !explicitEuropeanSaleRelease) return false;
+
   if (isSpeculativeSource(source)) return false;
 
   const currentYear = new Date().getUTCFullYear();
-  const explicitCurrent = /\b(current model|current generation|currently available|currently on sale|still on sale|current lineup|current range|new car configurator|order now|available to order|all new model|all new|latest model|configure now|build and price)\b/.test(text);
-  const explicitSale = /\b(currently available|currently on sale|still on sale|available to order|order now|configure now|in stock|available now)\b/.test(text);
-  const explicitOffer = /\b(price list|prices and specifications|price and specification|starting price|build your|configure|configurator|official price|available now|in stock)\b/.test(text);
-  const historicalRange = [...`${source?.title || ""} ${source?.snippet || ""}`.matchAll(/\b(20\d{2})\s*(?:-|–|—|to)\s*(20\d{2})\b/g)].some(match => Number(match[2]) < currentYear - 1);
-  const productPath = /\/(?:models?|all-models|vehicles?|passengercars|passenger-cars|new-cars|configurator)(?:\/|[-_.?]|$)/.test(url.pathname.toLowerCase());
-  const modelSpecificProductPage = exactModelInTitle && exactModelInPath && productPath;
-  const modelListingTitle = /\bmodels?\b|\bmodel overview\b|\bmodel range\b/.test(normalized(title));
+
+  const explicitOffer =
+    /\b(price list|prices and specifications|price and specification|starting price|build your|configure|configurator|official price|available now|in stock|preisliste|preise und technische daten|konfigurieren|konfigurator|nakonfigurovat|konfigurovat|configurer|configurateur|configurar|preisliste herunterladen)\b/.test(text);
+
+  const historicalRange = [
+    ...`${source?.title || ""} ${source?.snippet || ""}`.matchAll(
+      /\b(20\d{2})\s*(?:-|–|—|to)\s*(20\d{2})\b/g
+    )
+  ].some(match => Number(match[2]) < currentYear - 1);
+
   const nextYearMention = new RegExp(`\\b${currentYear + 1}\\b`).test(text);
 
-  // Budúci kalendárny rok bez jasného potvrdenia objednávania nie je dôkaz
-  // aktuálnej ponuky. Všeobecný konfigurátor ani stránka technických údajov
-  // bez produktového kontextu sa nesmie považovať za predajný dôkaz.
   if (nextYearMention && !explicitSale) return false;
   if (historicalRange && !explicitSale) return false;
-  return explicitSale || (explicitOffer && exactModelInTitle) || (modelSpecificProductPage && modelListingTitle && !historicalRange) || (modelSpecificProductPage && /\ball new\b/.test(text) && !historicalRange);
+
+  // Presný názov modelu + oficiálna európska produktová stránka
+  // + aktuálny konfigurátor/cena/objednávanie sú postačujúci dôkaz.
+  return (
+    explicitSale ||
+    (explicitOffer && exactModelInTitle) ||
+    (explicitSale && exactModelInPath && exactModelInTitle)
+  );
 }
 
 function hasCurrentEuropeanEvidence(candidate, sources) {
-  const relevant = (sources || []).filter(source => vehicleMatchesSource(candidate, source));
-  const currentOfficial = relevant.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model));
+  const relevant = (sources || []).filter(source =>
+    vehicleMatchesSource(candidate, source)
+  );
+
+  const officialUnavailable = relevant.some(source =>
+    isTrustedVehicleSource(candidate.brand, source) &&
+    isOfficialManufacturerSource(candidate.brand, source) &&
+    isEuropeanManufacturerSource(candidate.brand, source) &&
+    isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`)
+  );
+
+  const currentOfficial = relevant.filter(source =>
+    isCurrentModelEvidence(candidate.brand, source, candidate.model)
+  );
+
   if (!currentOfficial.length) return false;
 
-  // Contradictory evidence of a discontinued production run requires an
-  // explicit current sale/order statement on an official European page.
+  // Ak výrobca uvádza, že sa model už nepredáva ako nový,
+  // stará produktová stránka nestačí. Musí existovať nový dôkaz
+  // aktuálneho objednávania alebo konfigurácie.
+  const explicitNewOffer = currentOfficial.some(source => {
+    const text = `${source.title || ""} ${source.snippet || ""}`;
+    return (
+      hasCurrentSalePhrase(text) &&
+      !isExplicitModelUnavailable(text)
+    );
+  });
+
+  if (officialUnavailable && !explicitNewOffer) return false;
+
   const currentYear = new Date().getUTCFullYear();
+
   const historicalRange = relevant.some(source => {
     const rawText = `${source.title || ""} ${source.snippet || ""}`;
     const text = normalized(rawText);
-    const matches = [...rawText.matchAll(/\b(20\d{2})\s*(?:-|–|—|to)\s*(20\d{2})\b/g)];
-    return matches.some(match => Number(match[2]) < currentYear - 1 &&
-      /\b(spec|specification|dimensions|technical data|review|production|model)\b/.test(text));
+
+    const matches = [
+      ...rawText.matchAll(/\b(20\d{2})\s*(?:-|–|—|to)\s*(20\d{2})\b/g)
+    ];
+
+    return matches.some(match =>
+      Number(match[2]) < currentYear - 1 &&
+      /\b(spec|specification|dimensions|technical data|review|production|model)\b/.test(text)
+    );
   });
-  if (historicalRange) {
-    const unmistakablyCurrent = currentOfficial.some(source => {
-      const text = normalized(`${source.title || ""} ${source.snippet || ""}`);
-      return /\b(currently available|currently on sale|available to order|order now|still on sale|configure now|in stock|available now)\b/.test(text);
-    });
-    if (!unmistakablyCurrent) return false;
-  }
+
+  if (historicalRange && !explicitNewOffer) return false;
+
   return true;
 }
 
@@ -1091,16 +1212,40 @@ function sourceIdentityScore(car, source) {
   const titleNorm = normalized(title);
   const bodyNorm = normalized(body);
   let score = 0;
+
   if (brandMatchesText(car.brand, title)) score += 7;
   else if (brandMatchesText(car.brand, body)) score += 3;
+
   for (const token of tokens(car.model)) {
     if (titleNorm.includes(token)) score += 6;
     else if (bodyNorm.includes(token)) score += 2;
   }
+
   if (isOfficialManufacturerSource(car.brand, source)) score += 12;
   else if (isTrustedVehicleSource(car.brand, source)) score += 5;
+
   if (/\b(?:technical data|technical specifications|specifications|price list|configurator|model overview|current model|model year)\b/i.test(body)) score += 2;
+
+  // Významné pozitívne aj negatívne informácie musia zostať v limite zdrojov.
+  if (
+    isOfficialManufacturerSource(car.brand, source) &&
+    isEuropeanManufacturerSource(car.brand, source) &&
+    isExplicitModelUnavailable(body)
+  ) {
+    score += 60;
+  }
+
+  if (
+    isOfficialManufacturerSource(car.brand, source) &&
+    isEuropeanManufacturerSource(car.brand, source) &&
+    hasCurrentSalePhrase(body)
+  ) {
+    score += 35;
+  }
+
+  if (modelMatchesText(car.model, title)) score += 10;
   if (isSpeculativeSource(source)) score -= 30;
+
   return score;
 }
 
@@ -1108,40 +1253,90 @@ async function collectModelSources(candidates, firstSourceId = 1, searchState = 
   const results = await mapWithConcurrency(candidates, 2, async candidate => {
     const queries = modelResearchQueries(candidate);
     const queryErrors = [];
-    // Najviac dve súbežné požiadavky chránia vyhľadávacie API pred nárazovým 429.
+
     const groups = await mapWithConcurrency(queries, 2, async item => {
-      try { return await searchSources(item.query, searchState, { deep: item.deep, type: item.type }); }
-      catch (error) {
-        queryErrors.push({ type: item.type, code: error?.code || "SEARCH_ERROR", message: cleanString(error?.message, 200) });
-        console.warn(`CARMATCH AI: model source search failed for ${candidate.brand} ${candidate.model} (${item.type}):`, error.message);
+      try {
+        return await searchSources(item.query, searchState, { deep: item.deep, type: item.type });
+      } catch (error) {
+        queryErrors.push({
+          type: item.type,
+          code: error?.code || "SEARCH_ERROR",
+          message: cleanString(error?.message, 200)
+        });
+        console.warn(
+          `CARMATCH AI: model source search failed for ${candidate.brand} ${candidate.model} (${item.type}):`,
+          error.message
+        );
         return [];
       }
     });
 
     const byUrl = new Map();
+
     for (const item of groups.flat()) {
       if (!item?.url || !vehicleMatchesSource(candidate, item)) continue;
       const old = byUrl.get(item.url);
-      if (!old || (item.snippet || "").length > (old.snippet || "").length) byUrl.set(item.url, item);
+      if (!old || (item.snippet || "").length > (old.snippet || "").length) {
+        byUrl.set(item.url, item);
+      }
     }
-    const relevant = [...byUrl.values()].filter(item => !isLowTrustSource(item) && !isSpeculativeSource(item));
-    const trusted = relevant.filter(item => isTrustedVehicleSource(candidate.brand, item));
+
+    const relevant = [...byUrl.values()].filter(item =>
+      !isLowTrustSource(item) && !isSpeculativeSource(item)
+    );
+
+    const trusted = relevant.filter(item =>
+      isTrustedVehicleSource(candidate.brand, item)
+    );
+
     const matched = trusted
-      .sort((a, b) => Number(isCurrentModelEvidence(candidate.brand, b, candidate.model)) - Number(isCurrentModelEvidence(candidate.brand, a, candidate.model)) ||
-        sourceIdentityScore(candidate, b) - sourceIdentityScore(candidate, a) || (b.snippet || "").length - (a.snippet || "").length)
+      .sort((a, b) => {
+        const aUnavailable =
+          isOfficialManufacturerSource(candidate.brand, a) &&
+          isEuropeanManufacturerSource(candidate.brand, a) &&
+          isExplicitModelUnavailable(`${a.title || ""} ${a.snippet || ""}`);
+
+        const bUnavailable =
+          isOfficialManufacturerSource(candidate.brand, b) &&
+          isEuropeanManufacturerSource(candidate.brand, b) &&
+          isExplicitModelUnavailable(`${b.title || ""} ${b.snippet || ""}`);
+
+        return (
+          Number(bUnavailable) - Number(aUnavailable) ||
+          Number(isCurrentModelEvidence(candidate.brand, b, candidate.model)) -
+            Number(isCurrentModelEvidence(candidate.brand, a, candidate.model)) ||
+          sourceIdentityScore(candidate, b) - sourceIdentityScore(candidate, a) ||
+          (b.snippet || "").length - (a.snippet || "").length
+        );
+      })
       .slice(0, MAX_SOURCES_PER_CAR);
 
     if (!matched.length) {
       const providerFailures = searchFailureSummary(searchState);
-      const unavailable = queryErrors.some(item => item.code === "WEB_SEARCH_UNAVAILABLE") || (providerFailures.length > 0 && searchState.disabled.serper && searchState.disabled.tavily);
+      const unavailable =
+        queryErrors.some(item => item.code === "WEB_SEARCH_UNAVAILABLE") ||
+        (providerFailures.length > 0 && searchState.disabled.serper && searchState.disabled.tavily);
+
       if (unavailable) {
-        throw new HttpError(`Webové vyhľadávanie je dočasne nedostupné pri overovaní ${candidate.brand} ${candidate.model}.`, 503, "WEB_SEARCH_UNAVAILABLE", {
-          brand: candidate.brand, model: candidate.model, queryErrors, providerFailures, disabledProviders: { ...searchState.disabled }
-        });
+        throw new HttpError(
+          `Webové vyhľadávanie je dočasne nedostupné pri overovaní ${candidate.brand} ${candidate.model}.`,
+          503,
+          "WEB_SEARCH_UNAVAILABLE",
+          {
+            brand: candidate.brand,
+            model: candidate.model,
+            queryErrors,
+            providerFailures,
+            disabledProviders: { ...searchState.disabled }
+          }
+        );
       }
+
       console.warn("CARMATCH AI: candidate rejected because no reliable model sources were found", {
-        car: `${candidate.brand} ${candidate.model}`, queryErrors: queryErrors.length
+        car: `${candidate.brand} ${candidate.model}`,
+        queryErrors: queryErrors.length
       });
+
       return [];
     }
 
@@ -1149,35 +1344,50 @@ async function collectModelSources(candidates, firstSourceId = 1, searchState = 
       car: `${candidate.brand} ${candidate.model}`,
       queries: queries.length,
       accepted: matched.length,
+      currentOfferSources: matched.filter(source =>
+        isCurrentModelEvidence(candidate.brand, source, candidate.model)
+      ).length,
+      unavailableEvidenceSources: matched.filter(source =>
+        isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`)
+      ).length,
       sources: matched.map(source => ({
         title: cleanString(source.title, 100),
         host: sourceHost(source),
         official: isOfficialManufacturerSource(candidate.brand, source),
+        european: isEuropeanManufacturerSource(candidate.brand, source),
+        currentOffer: isCurrentModelEvidence(candidate.brand, source, candidate.model),
+        unavailableEvidence: isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`),
         trusted: isTrustedVehicleSource(candidate.brand, source),
         excerptLength: (source.snippet || "").length
       }))
     });
+
     return matched;
   });
 
   const all = [];
   const perCar = [];
   let next = firstSourceId;
+
   for (const rows of results) {
     const assigned = assignSourceIds(rows, next, MAX_SOURCES_PER_CAR);
     perCar.push(assigned);
     all.push(...assigned);
     next += assigned.length;
   }
+
   return { all: all.slice(0, MAX_TOTAL_SOURCES), perCar };
 }
 
 function detailedPrompt(input, candidates, sourceGroups) {
   const labels = ["vehicle1", "vehicle2", "vehicle3"];
+
   const evidence = candidates.map((candidate, index) => {
     const sources = sourceGroups[index] || [];
     return `${labels[index]} – PEVNE PRIRADENÉ AUTO: ${candidate.brand} ${candidate.model}\n` +
-      (sources.length ? sources.map(source => `${source.id} | ${source.title}\n${cleanString(source.snippet, 850)}\nURL: ${source.url}`).join("\n\n") : "Žiadne použiteľné zdroje.");
+      (sources.length
+        ? sources.map(source => `${source.id} | ${source.title}\n${cleanString(source.snippet, 850)}\nURL: ${source.url}`).join("\n\n")
+        : "Žiadne použiteľné zdroje.");
   }).join("\n\n==============================\n\n");
 
   return `Si automobilový rešeršný asistent pre Slovensko. Odpovedaj po slovensky a vráť iba JSON presne podľa schémy.\n` +
@@ -1308,10 +1518,11 @@ function sourceModelYearFact(car, source) {
     const match = norm.match(pattern);
     if (match) {
       const year = Number(match[1]);
-      if (year >= 1990 && year <= new Date().getUTCFullYear() + 1) return { value: year, source, kind: "explicit_model_year" };
+      if (year >= 1990 && year <= new Date().getUTCFullYear() + 1) {
+        return { value: year, source, kind: "explicit_model_year" };
+      }
     }
   }
-  // Produkčné roky, dátum uvedenia a rok publikovania nikdy nepovažujeme za MY.
   return null;
 }
 
@@ -1333,50 +1544,58 @@ function inferGenerationFromSources(car, sources) {
   const relevant = sources
     .filter(source => vehicleMatchesSource(car, source) && isCurrentModelEvidence(car.brand, source, car.model))
     .sort((a, b) => sourceIdentityScore(car, b) - sourceIdentityScore(car, a));
+
   const phrases = [
     { pattern: /\b(?:second|2nd) generation\b|\bII\s*generation\b|\bdruha generacia\b/i, value: "2. generácia" },
     { pattern: /\b(?:third|3rd) generation\b|\bIII\s*generation\b|\btretia generacia\b/i, value: "3. generácia" },
     { pattern: /\b(?:fourth|4th) generation\b|\bIV\s*generation\b|\bstvrta generacia\b/i, value: "4. generácia" },
     { pattern: /\b(?:first|1st) generation\b|\bI\s*generation\b|\bprva generacia\b/i, value: "1. generácia" }
   ];
+
   for (const phrase of phrases) {
-    const matching = relevant.filter(source => phrase.pattern.test(normalized(`${source.title || ""} ${source.snippet || ""}`)));
+    const matching = relevant.filter(source =>
+      phrase.pattern.test(normalized(`${source.title || ""} ${source.snippet || ""}`))
+    );
     const official = matching.some(source => isOfficialManufacturerSource(car.brand, source));
     const hosts = new Set(matching.map(sourceHost).filter(Boolean));
     if (official || hosts.size >= 2) return phrase.value;
   }
 
-  // Some manufacturers identify generations by chassis/series codes rather
-  // than ordinal numbers (e.g. a model code in brackets). Accept a code only
-  // when it is explicitly tied to this model and either published by the
-  // manufacturer or independently repeated by two trusted domains.
   const codeFacts = new Map();
+
   for (const source of relevant) {
     const rawText = `${source.title || ""} ${source.snippet || ""}`;
     const codes = [...rawText.matchAll(/\b([A-Z]{1,3}\d{2,4})\b/g)];
+
     for (const match of codes) {
       const code = match[1].toUpperCase();
       const before = rawText.slice(Math.max(0, match.index - 90), match.index);
       const after = rawText.slice(match.index + match[0].length, match.index + match[0].length + 90);
       const normalizedText = normalized(rawText);
       const modelAndCode = normalized(`${car.brand} ${car.model} ${code}`);
-      const explicitAssociation = /\b(generation|chassis|model code|series|baureihe|platform|internal designation|type code)\b/i.test(`${before} ${after}`) ||
+      const explicitAssociation =
+        /\b(generation|chassis|model code|series|baureihe|platform|internal designation|type code)\b/i.test(`${before} ${after}`) ||
         ` ${normalizedText} `.includes(` ${modelAndCode} `);
+
       if (!explicitAssociation) continue;
+
       const fact = codeFacts.get(code) || { hosts: new Set(), official: false };
       fact.hosts.add(sourceHost(source));
       fact.official = fact.official || isOfficialManufacturerSource(car.brand, source);
       codeFacts.set(code, fact);
     }
   }
-  for (const [code, fact] of codeFacts) if (fact.official || fact.hosts.size >= 2) return code;
+
+  for (const [code, fact] of codeFacts) {
+    if (fact.official || fact.hosts.size >= 2) return code;
+  }
+
   return null;
 }
 
 function verifyOfficialUrl(value, sourceIds, sources, brand) {
   const url = safeHttpsUrl(value);
   if (!url) return "";
-  // URL musí byť presne medzi zdrojmi a hostiteľ musí patriť výrobcovi.
   return sources.some(source =>
     sourceIds.includes(source.id) &&
     safeHttpsUrl(source.url) === url &&
@@ -1389,7 +1608,7 @@ function verifyConfiguratorUrl(value, sourceIds, sources, brand) {
   if (!url) return "";
   const source = sources.find(item => sourceIds.includes(item.id) && safeHttpsUrl(item.url) === url);
   const evidence = normalized(`${source?.title || ""} ${source?.snippet || ""} ${url}`);
-  return /\b(configurator|configure|konfigurator|konfigurovat|build your|build and price|build your own)\b/.test(evidence) ? url : "";
+  return /\b(configurator|configure|konfigurator|konfigurieren|konfigurovat|nakonfigurovat|configurer|configurateur|build your|build and price|build your own)\b/.test(evidence) ? url : "";
 }
 
 function verifyPriceSource(value, price, sourceIds, sources, brand) {
@@ -1424,79 +1643,144 @@ function parsePowerKw(value) {
 
 function normalizeCar(rawCar, candidate, allSources, filters) {
   const raw = rawCar && typeof rawCar === "object" && !Array.isArray(rawCar) ? rawCar : {};
-  // Identita pochádza iba z kandidátskeho výberu, nikdy z finálnej odpovede AI.
+
   const identity = {
     brand: cleanString(candidate?.brand, 80),
     model: cleanString(candidate?.model, 100),
     name: `${cleanString(candidate?.brand, 80)} ${cleanString(candidate?.model, 100)}`.trim()
   };
-  if (!identity.brand || !identity.model) throw new HttpError("Kandidát nemá platnú značku a model.", 502, "CANDIDATE_IDENTITY_INCOMPLETE");
+
+  if (!identity.brand || !identity.model) {
+    throw new HttpError("Kandidát nemá platnú značku a model.", 502, "CANDIDATE_IDENTITY_INCOMPLETE");
+  }
+
   const carSources = relevantSourcesForCar(identity, allSources)
     .filter(source => isTrustedVehicleSource(identity.brand, source));
+
   const sourceIds = carSources.map(source => source.id);
-  const evidenceSources = carSources.filter(source => !isSpeculativeSource(source) && !isLowTrustSource(source));
-  const evidence = evidenceSources.map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
+  const evidenceSources = carSources.filter(source =>
+    !isSpeculativeSource(source) && !isLowTrustSource(source)
+  );
+
+  const evidence = evidenceSources
+    .map(source => `${source.title}\n${source.snippet}\n${source.url}`)
+    .join("\n\n");
 
   const rawGeneration = cleanString(raw.generation, 120);
   const rawYear = parseNumeric(raw.modelYear ?? raw.year);
   const inferredGeneration = inferGenerationFromSources(identity, evidenceSources);
-  const generationEvidence = evidenceSources.filter(source => isCurrentModelEvidence(identity.brand, source, identity.model))
-    .map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
-  const generation = rawGeneration && verifyGeneration(rawGeneration, generationEvidence) ? rawGeneration : inferredGeneration;
+
+  const generationEvidence = evidenceSources
+    .filter(source => isCurrentModelEvidence(identity.brand, source, identity.model))
+    .map(source => `${source.title}\n${source.snippet}\n${source.url}`)
+    .join("\n\n");
+
+  const generation =
+    rawGeneration && verifyGeneration(rawGeneration, generationEvidence)
+      ? rawGeneration
+      : inferredGeneration;
+
   const inferredYear = inferModelYearFromSources(identity, evidenceSources);
-  const modelYear = rawYear !== null && verifyModelYear(rawYear, identity, evidenceSources) ? Math.round(rawYear) : inferredYear;
+  const modelYear =
+    rawYear !== null && verifyModelYear(rawYear, identity, evidenceSources)
+      ? Math.round(rawYear)
+      : inferredYear;
+
   const generationVerified = Boolean(generation) && verifyGeneration(generation, generationEvidence);
   const yearVerified = Number.isInteger(modelYear) && verifyModelYear(modelYear, identity, evidenceSources);
-  // Neoverená identita generácie/roka nie je dôvod na pád celého vyhľadávania.
+
   const safeGeneration = generationVerified ? generation : null;
   const safeModelYear = yearVerified ? modelYear : null;
 
   const rawEngine = cleanString(raw.engine, 100);
   const rawTrim = cleanString(raw.trim, 100);
-  const variantAnchors = [rawEngine, rawTrim].filter(value => value && normalized(value) !== "neoverene");
+  const variantAnchors = [rawEngine, rawTrim].filter(value =>
+    value && normalized(value) !== "neoverene"
+  );
+
   const variantSources = evidenceSources.filter(source => {
     const sourceText = `${source.title}\n${source.snippet}\n${source.url}`;
     return variantAnchors.some(anchor => verifyText(anchor, sourceText, 1));
   });
-  const variantEvidence = variantSources.map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
+
+  const variantEvidence = variantSources
+    .map(source => `${source.title}\n${source.snippet}\n${source.url}`)
+    .join("\n\n");
 
   const rawPower = cleanString(raw.power, 80);
-  const power = variantSources.length && verifyPower(rawPower, variantEvidence) ? rawPower : "Neoverené";
+  const power = variantSources.length && verifyPower(rawPower, variantEvidence)
+    ? rawPower
+    : "Neoverené";
+
   const rawPrice = cleanString(raw.price, 100);
   const officialPriceSources = evidenceSources.filter(source =>
     isEuropeanManufacturerSource(identity.brand, source) &&
-    (!variantAnchors.length || variantAnchors.some(anchor => verifyText(anchor, `${source.title}\n${source.snippet}\n${source.url}`, 1)))
+    (!variantAnchors.length || variantAnchors.some(anchor =>
+      verifyText(anchor, `${source.title}\n${source.snippet}\n${source.url}`, 1)
+    ))
   );
-  const officialPriceEvidence = officialPriceSources.map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
-  const price = verifyPrice(rawPrice, officialPriceEvidence) ? rawPrice : "Cena neoverená";
+
+  const officialPriceEvidence = officialPriceSources
+    .map(source => `${source.title}\n${source.snippet}\n${source.url}`)
+    .join("\n\n");
+
+  const price = verifyPrice(rawPrice, officialPriceEvidence)
+    ? rawPrice
+    : "Cena neoverená";
+
   const seats = verifySeats(raw.seats, evidence) ? Number(raw.seats) : null;
+
   const trunkRaw = raw.trunkLiters ?? raw.trunk ?? raw.bootSpace;
-  const trunkLiters = verifyUnitNumber(trunkRaw, evidence, "(?:l|litres?|liters?|litrov|litre)\\b", 0.02, 2) ? parseNumeric(trunkRaw) : null;
+  const trunkLiters = verifyUnitNumber(
+    trunkRaw,
+    evidence,
+    "(?:l|litres?|liters?|litrov|litre)\\b",
+    0.02,
+    2
+  ) ? parseNumeric(trunkRaw) : null;
+
   const lengthRaw = raw.lengthMm ?? raw.length;
-  const lengthMm = verifyUnitNumber(lengthRaw, evidence, "mm\\b", 0.01, 5) ? parseNumeric(lengthRaw) : null;
+  const lengthMm = verifyUnitNumber(lengthRaw, evidence, "mm\\b", 0.01, 5)
+    ? parseNumeric(lengthRaw)
+    : null;
 
   const consumptionRaw = cleanString(raw.consumptionWltp ?? raw.wltpConsumption, 80);
   let consumptionWltp = "Neoverené";
+
   if (consumptionRaw && variantSources.length && /\bWLTP\b/i.test(variantEvidence)) {
     const numeric = parseNumeric(consumptionRaw);
-    const unitPattern = /kWh/i.test(consumptionRaw) ? "kWh(?:\\s*\\/\\s*100\\s*km)?\\b" : "l(?:\\s*\\/\\s*100\\s*km)?\\b";
-    if (numeric !== null && verifyUnitNumber(numeric, variantEvidence, unitPattern, 0.05, 0.1)) consumptionWltp = consumptionRaw;
+    const unitPattern = /kWh/i.test(consumptionRaw)
+      ? "kWh(?:\\s*\\/\\s*100\\s*km)?\\b"
+      : "l(?:\\s*\\/\\s*100\\s*km)?\\b";
+
+    if (numeric !== null && verifyUnitNumber(numeric, variantEvidence, unitPattern, 0.05, 0.1)) {
+      consumptionWltp = consumptionRaw;
+    }
   }
 
   const textField = (value, fieldEvidence = evidence, fallback = "Neoverené") => {
     const candidateText = cleanString(value, 100);
-    return candidateText && verifyText(candidateText, fieldEvidence, 1) ? candidateText : fallback;
+    return candidateText && verifyText(candidateText, fieldEvidence, 1)
+      ? candidateText
+      : fallback;
   };
+
   const officialPriceSourceIds = officialPriceSources.map(source => source.id);
-  const verifiedPriceSource = price !== "Cena neoverená" ? verifyPriceSource(raw.priceSource, price, officialPriceSourceIds, officialPriceSources, identity.brand) : "";
+
+  const verifiedPriceSource = price !== "Cena neoverená"
+    ? verifyPriceSource(raw.priceSource, price, officialPriceSourceIds, officialPriceSources, identity.brand)
+    : "";
+
   const finalPrice = verifiedPriceSource ? price : "Cena neoverená";
   const priceSource = verifiedPriceSource;
   const configurator = verifyConfiguratorUrl(raw.configurator, sourceIds, carSources, identity.brand);
   const officialUrl = verifyOfficialUrl(raw.officialUrl, sourceIds, carSources, identity.brand);
 
-  const supportedList = (value) => Array.isArray(value)
+  const supportedList = value => Array.isArray(value)
     ? value.slice(0, 3).map(item => cleanString(item, 150)).filter(item => item && verifyText(item, evidence, 1))
     : [];
+
+  const currentModelVerified = hasCurrentEuropeanEvidence(identity, carSources);
 
   return {
     brand: identity.brand,
@@ -1504,8 +1788,8 @@ function normalizeCar(rawCar, candidate, allSources, filters) {
     name: identity.name,
     generation: safeGeneration,
     generationStatus: safeGeneration ? "verified" : "unverified",
-    currentModelVerified: hasCurrentEuropeanEvidence(identity, carSources),
-    marketStatus: hasCurrentEuropeanEvidence(identity, carSources) ? "verified" : "unverified",
+    currentModelVerified,
+    marketStatus: currentModelVerified ? "verified" : "unverified",
     modelYear: safeModelYear,
     modelYearStatus: safeModelYear ? "verified" : "unverified",
     year: safeModelYear,
@@ -1534,19 +1818,39 @@ function normalizeCar(rawCar, candidate, allSources, filters) {
 
 function validateFilters(cars, filters) {
   for (const car of cars) {
-    if (filters.seats && (car.seats === null || car.seats < filters.seats)) throw new HttpError(`${car.name}: požadovaný počet sedadiel sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
-    if (filters.power && (parsePowerKw(car.power) === null || parsePowerKw(car.power) < filters.power)) throw new HttpError(`${car.name}: požadovaný výkon sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
-    if (filters.trunk && (car.trunkLiters === null || car.trunkLiters < filters.trunk)) throw new HttpError(`${car.name}: požadovaný objem kufra sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
-    if (filters.length && (car.lengthMm === null || car.lengthMm > filters.length * 1000)) throw new HttpError(`${car.name}: požadovanú dĺžku sa nepodarilo potvrdiť alebo ju auto prekračuje.`, 502, "FILTER_NOT_VERIFIED");
-    if (filters.year && (car.modelYear === null || car.modelYear < filters.year)) throw new HttpError(`${car.name}: modelový rok sa nepodarilo potvrdiť alebo je starší než požadovaný rok.`, 502, "FILTER_NOT_VERIFIED");
+    if (filters.seats && (car.seats === null || car.seats < filters.seats)) {
+      throw new HttpError(`${car.name}: požadovaný počet sedadiel sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
+    }
+    if (filters.power && (parsePowerKw(car.power) === null || parsePowerKw(car.power) < filters.power)) {
+      throw new HttpError(`${car.name}: požadovaný výkon sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
+    }
+    if (filters.trunk && (car.trunkLiters === null || car.trunkLiters < filters.trunk)) {
+      throw new HttpError(`${car.name}: požadovaný objem kufra sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
+    }
+    if (filters.length && (car.lengthMm === null || car.lengthMm > filters.length * 1000)) {
+      throw new HttpError(`${car.name}: požadovanú dĺžku sa nepodarilo potvrdiť alebo ju auto prekračuje.`, 502, "FILTER_NOT_VERIFIED");
+    }
+    if (filters.year && (car.modelYear === null || car.modelYear < filters.year)) {
+      throw new HttpError(`${car.name}: modelový rok sa nepodarilo potvrdiť alebo je starší než požadovaný rok.`, 502, "FILTER_NOT_VERIFIED");
+    }
     if (filters.budget) {
       const priceAmount = car.price === "Cena neoverená" ? null : parseNumeric(car.price);
-      if (priceAmount === null || priceAmount > filters.budget) throw new HttpError(`${car.name}: cenu sa nepodarilo potvrdiť v rámci zadaného rozpočtu.`, 502, "FILTER_NOT_VERIFIED");
+      if (priceAmount === null || priceAmount > filters.budget) {
+        throw new HttpError(`${car.name}: cenu sa nepodarilo potvrdiť v rámci zadaného rozpočtu.`, 502, "FILTER_NOT_VERIFIED");
+      }
     }
-    if (filters.avoid && normalized(filters.avoid).split(" ").some(token => token && normalized(car.brand).includes(token))) throw new HttpError(`${car.name}: značka je uvedená medzi značkami, ktorým sa chceš vyhnúť.`, 502, "FILTER_NOT_VERIFIED");
-    if (filters.drive && (car.drivetrain === "Neoverené" || !drivetrainMatches(car.drivetrain, filters.drive))) throw new HttpError(`${car.name}: pohon sa nepodarilo potvrdiť alebo nespĺňa filter.`, 502, "FILTER_NOT_VERIFIED");
-    if (filters.fuel && (car.fuel === "Neoverené" || !normalized(car.fuel).includes(normalized(filters.fuel)))) throw new HttpError(`${car.name}: palivo sa nepodarilo potvrdiť alebo nespĺňa filter.`, 502, "FILTER_NOT_VERIFIED");
-    if (filters.body && (car.body === "Neoverené" || !normalized(car.body).includes(normalized(filters.body)))) throw new HttpError(`${car.name}: karosériu sa nepodarilo potvrdiť alebo nespĺňa filter.`, 502, "FILTER_NOT_VERIFIED");
+    if (filters.avoid && normalized(filters.avoid).split(" ").some(token => token && normalized(car.brand).includes(token))) {
+      throw new HttpError(`${car.name}: značka je uvedená medzi značkami, ktorým sa chceš vyhnúť.`, 502, "FILTER_NOT_VERIFIED");
+    }
+    if (filters.drive && (car.drivetrain === "Neoverené" || !drivetrainMatches(car.drivetrain, filters.drive))) {
+      throw new HttpError(`${car.name}: pohon sa nepodarilo potvrdiť alebo nespĺňa filter.`, 502, "FILTER_NOT_VERIFIED");
+    }
+    if (filters.fuel && (car.fuel === "Neoverené" || !normalized(car.fuel).includes(normalized(filters.fuel)))) {
+      throw new HttpError(`${car.name}: palivo sa nepodarilo potvrdiť alebo nespĺňa filter.`, 502, "FILTER_NOT_VERIFIED");
+    }
+    if (filters.body && (car.body === "Neoverené" || !normalized(car.body).includes(normalized(filters.body)))) {
+      throw new HttpError(`${car.name}: karosériu sa nepodarilo potvrdiť alebo ju auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
+    }
   }
 }
 
@@ -1559,20 +1863,35 @@ function rejectedPhotoText(value) {
 function generationPhotoMatch(haystack, car) {
   const generation = cleanString(car.generation, 100);
   if (!generation) return false;
+
   const hay = normalized(haystack);
   const codes = generation.match(/\b[A-Z]{1,3}\d{2,4}\b/gi) || [];
+
   if (codes.length) return codes.every(code => hay.includes(normalized(code)));
+
   const gen = normalized(generation);
   if (gen.length >= 6 && hay.includes(gen)) return true;
+
   const ordinalMatch = generation.match(/\b(1|2|3|4|first|second|third|fourth|1st|2nd|3rd|4th)\b/i);
   if (!ordinalMatch) return false;
+
   const word = ordinalMatch[1].toLowerCase();
+
   const alternatives = {
-    "1": ["first generation", "1st generation", "1st gen"], first: ["first generation", "1st generation", "1st gen"], "1st": ["first generation", "1st generation", "1st gen"],
-    "2": ["second generation", "2nd generation", "2nd gen", "ii generation", "2 generation", "druha generacia", "2 generacia"], second: ["second generation", "2nd generation", "2nd gen", "ii generation", "druha generacia"], "2nd": ["second generation", "2nd generation", "2nd gen", "ii generation", "druha generacia"],
-    "3": ["third generation", "3rd generation", "3rd gen", "iii generation", "3 generation", "tretia generacia", "3 generacia"], third: ["third generation", "3rd generation", "3rd gen", "iii generation", "tretia generacia"], "3rd": ["third generation", "3rd generation", "3rd gen", "iii generation", "tretia generacia"],
-    "4": ["fourth generation", "4th generation", "4th gen", "iv generation", "4 generation", "stv rta generacia", "4 generacia"], fourth: ["fourth generation", "4th generation", "4th gen", "iv generation"], "4th": ["fourth generation", "4th generation", "4th gen", "iv generation"]
+    "1": ["first generation", "1st generation", "1st gen"],
+    first: ["first generation", "1st generation", "1st gen"],
+    "1st": ["first generation", "1st generation", "1st gen"],
+    "2": ["second generation", "2nd generation", "2nd gen", "ii generation", "2 generation", "druha generacia", "2 generacia"],
+    second: ["second generation", "2nd generation", "2nd gen", "ii generation", "druha generacia"],
+    "2nd": ["second generation", "2nd generation", "2nd gen", "ii generation", "druha generacia"],
+    "3": ["third generation", "3rd generation", "3rd gen", "iii generation", "3 generation", "tretia generacia", "3 generacia"],
+    third: ["third generation", "3rd generation", "3rd gen", "iii generation", "tretia generacia"],
+    "3rd": ["third generation", "3rd generation", "3rd gen", "iii generation", "tretia generacia"],
+    "4": ["fourth generation", "4th generation", "4th gen", "iv generation", "4 generation", "stv rta generacia", "4 generacia"],
+    fourth: ["fourth generation", "4th generation", "4th gen", "iv generation"],
+    "4th": ["fourth generation", "4th generation", "4th gen", "iv generation"]
   };
+
   return (alternatives[word] || []).some(term => hay.includes(normalized(term)));
 }
 
@@ -1580,62 +1899,95 @@ function photoMetadataMatches(item, car) {
   const title = cleanString(item?.title, 350);
   const sourceUrl = safeHttpsUrl(item?.link || item?.source || item?.descriptionurl);
   const haystack = normalized(`${title} ${sourceUrl}`);
-  if (!haystack || rejectedPhotoText(title) || isSpeculativeSource({ title, snippet: sourceUrl })) return false;
+
+  if (!haystack || rejectedPhotoText(title) || isSpeculativeSource({ title, snippet: sourceUrl })) {
+    return false;
+  }
+
   if (!brandMatchesText(car.brand, title) || !modelMatchesText(car.model, title)) return false;
 
   const years = [...haystack.matchAll(/\b(20\d{2})\b/g)].map(match => Number(match[1]));
   const yearMatched = Number.isInteger(car.modelYear) && years.includes(car.modelYear);
   const generationMatched = Boolean(car.generation) && generationPhotoMatch(title, car);
+
   if (car.generation && !generationMatched && !yearMatched) return false;
   if (Number.isInteger(car.modelYear) && !yearMatched && !generationMatched) return false;
   if (Number.isInteger(car.modelYear) && years.some(year => year !== car.modelYear) && !generationMatched) return false;
 
   const expectedCodes = cleanString(car.generation, 100).match(/\b[A-Z]{1,3}\d{2,4}\b/gi) || [];
   const foundCodes = title.match(/\b[A-Z]{1,3}\d{2,4}\b/gi) || [];
-  if (expectedCodes.length && (!foundCodes.length || !expectedCodes.some(code => foundCodes.some(found => normalized(found) === normalized(code))))) return false;
 
-  // Generation/model year can be unavailable even when the European model
-  // itself is confirmed. In that case accept only a photo title with the exact
-  // brand+full model name; an old dated image is still rejected. The response
-  // keeps photoStatus=model_matched so this is not mislabelled as generation proof.
+  if (
+    expectedCodes.length &&
+    (!foundCodes.length || !expectedCodes.some(code =>
+      foundCodes.some(found => normalized(found) === normalized(code))
+    ))
+  ) {
+    return false;
+  }
+
   if (!yearMatched && !generationMatched) {
     const currentYear = new Date().getUTCFullYear();
     if (car.marketStatus !== "verified") return false;
     if (years.some(year => year < currentYear - 2)) return false;
   }
+
   return true;
 }
 
 async function searchSerperPhotos(car, searchState = null) {
   if (!SERPER_API_KEY) return [];
-  const identityHint = car.generation || (car.modelYear ? `model year ${car.modelYear}` : `current European model ${new Date().getUTCFullYear()}`);
+
+  const identityHint = car.generation ||
+    (car.modelYear ? `model year ${car.modelYear}` : `current European model ${new Date().getUTCFullYear()}`);
+
   const queries = [
     `${car.brand} ${car.model} ${identityHint} official press image exterior`,
     `${car.brand} ${car.model} official manufacturer media gallery current model exterior`
   ];
+
   const output = [];
   const seen = new Set();
   let lastError = null;
   let received = 0;
+
   for (const query of queries) {
     let rows = [];
-    try { rows = await serperSearch(query, "images", 10); received += rows.length; }
-    catch (error) {
+
+    try {
+      rows = await serperSearch(query, "images", 10);
+      received += rows.length;
+    } catch (error) {
       lastError = error;
       recordSearchFailure(searchState, "serper", error);
-      if (Number(error?.statusCode) === 400 && searchState?.disabled) searchState.disabled.serperImages = true;
-      console.warn(`CARMATCH AI: Serper image query failed for ${car.name}:`, { statusCode: Number(error?.statusCode) || null, message: cleanString(error?.message, 300) });
+
+      if (Number(error?.statusCode) === 400 && searchState?.disabled) {
+        searchState.disabled.serperImages = true;
+      }
+
+      console.warn(`CARMATCH AI: Serper image query failed for ${car.name}:`, {
+        statusCode: Number(error?.statusCode) || null,
+        message: cleanString(error?.message, 300)
+      });
+
       if (searchState?.disabled?.serper || searchState?.disabled?.serperImages) break;
       continue;
     }
+
     for (const item of rows) {
       if (!photoMetadataMatches(item, car)) continue;
+
       const url = safeHttpsUrl(item.imageUrl || item.thumbnailUrl);
       const source = safeHttpsUrl(item.link);
+
       if (!url || !source || seen.has(url)) continue;
+
       seen.add(url);
+
       const photoTitle = cleanString(item.title, 250);
-      const photoYears = [...normalized(photoTitle).matchAll(/\b(20\d{2})\b/g)].map(match => Number(match[1]));
+      const photoYears = [...normalized(photoTitle).matchAll(/\b(20\d{2})\b/g)]
+        .map(match => Number(match[1]));
+
       output.push({
         url,
         source,
@@ -1645,12 +1997,25 @@ async function searchSerperPhotos(car, searchState = null) {
         modelYearMatched: photoYears.includes(Number(car.modelYear)),
         generationMatched: generationPhotoMatch(photoTitle, car)
       });
+
       if (output.length >= MAX_PHOTOS_PER_CAR) break;
     }
+
     if (output.length > 0) break;
   }
-  if (!output.length && lastError) console.warn(`CARMATCH AI: Serper returned no usable photos for ${car.name}; last error:`, lastError.message);
-  console.info("CARMATCH AI: Serper photo search", { car: car.name, queries: queries.length, received, accepted: output.length, configured: true });
+
+  if (!output.length && lastError) {
+    console.warn(`CARMATCH AI: Serper returned no usable photos for ${car.name}; last error:`, lastError.message);
+  }
+
+  console.info("CARMATCH AI: Serper photo search", {
+    car: car.name,
+    queries: queries.length,
+    received,
+    accepted: output.length,
+    configured: true
+  });
+
   return output;
 }
 
@@ -1665,6 +2030,7 @@ function commonsRetryDelay(response) {
 
 async function fetchCommonsWithRetry(url) {
   let response;
+
   for (let attempt = 0; attempt < 2; attempt++) {
     response = await fetchWithTimeout(url, {
       method: "GET",
@@ -1674,69 +2040,130 @@ async function fetchCommonsWithRetry(url) {
         "Api-User-Agent": "CARMATCH-AI/1.0 (https://carmatchai.vercel.app)"
       }
     }, IMAGE_TIMEOUT_MS);
+
     if (response.status !== 429 && response.status !== 503) return response;
     if (attempt === 1) return response;
+
     const delay = commonsRetryDelay(response);
     if (delay > 2500) return response;
+
     await new Promise(resolve => setTimeout(resolve, delay));
   }
+
   return response;
 }
 
 async function searchCommonsPhotos(car) {
   const identityHint = car.generation || (car.modelYear ? ` ${car.modelYear}` : "");
   const query = `${car.brand} ${car.model}${identityHint}`;
+
   const params = new URLSearchParams({
-    action: "query", generator: "search", gsrsearch: query, gsrnamespace: "6", gsrlimit: "30",
-    prop: "imageinfo", iiprop: "url|extmetadata", iiurlwidth: "1400", format: "json", origin: "*"
+    action: "query",
+    generator: "search",
+    gsrsearch: query,
+    gsrnamespace: "6",
+    gsrlimit: "30",
+    prop: "imageinfo",
+    iiprop: "url|extmetadata",
+    iiurlwidth: "1400",
+    format: "json",
+    origin: "*"
   });
+
   const response = await fetchCommonsWithRetry(`https://commons.wikimedia.org/w/api.php?${params.toString()}`);
   if (!response.ok) throw new Error(`Wikimedia HTTP ${response.status} for ${car.name}`);
+
   const data = await responseJson(response);
-  if (data?.error) throw new Error(`Wikimedia API: ${cleanString(data.error.info || data.error.code, 250)}`);
+
+  if (data?.error) {
+    throw new Error(`Wikimedia API: ${cleanString(data.error.info || data.error.code, 250)}`);
+  }
+
   const pages = Object.values(data?.query?.pages || {});
   const output = [];
   const seen = new Set();
+
   for (const page of pages) {
     const title = cleanString(page?.title, 300).replace(/^File:/i, "");
     const info = page?.imageinfo?.[0] || {};
+
     if (info.mime && !String(info.mime).startsWith("image/")) continue;
+
     const item = { title, link: info.descriptionurl || page?.canonicalurl };
     if (!photoMetadataMatches(item, car)) continue;
+
     const url = safeHttpsUrl(info.thumburl || info.url);
     const source = safeHttpsUrl(info.descriptionurl || page?.canonicalurl);
+
     if (!url || !source || seen.has(url)) continue;
+
     seen.add(url);
+
     output.push({
-      url, source, title, width: Number(info.width) || null, height: Number(info.height) || null,
-      modelYearMatched: [...normalized(title).matchAll(/\b(20\d{2})\b/g)].some(match => Number(match[1]) === Number(car.modelYear)),
+      url,
+      source,
+      title,
+      width: Number(info.width) || null,
+      height: Number(info.height) || null,
+      modelYearMatched: [...normalized(title).matchAll(/\b(20\d{2})\b/g)]
+        .some(match => Number(match[1]) === Number(car.modelYear)),
       generationMatched: generationPhotoMatch(title, car)
     });
+
     if (output.length >= MAX_PHOTOS_PER_CAR) break;
   }
-  console.info("CARMATCH AI: Wikimedia photo search", { car: car.name, queries: 1, received: pages.length, accepted: output.length });
+
+  console.info("CARMATCH AI: Wikimedia photo search", {
+    car: car.name,
+    queries: 1,
+    received: pages.length,
+    accepted: output.length
+  });
+
   return output;
 }
 
 async function findPhotosForCar(car, searchState = null) {
   let photos = [];
+
   if (SERPER_API_KEY && !searchState?.disabled?.serper && !searchState?.disabled?.serperImages) {
-    try { photos = await searchSerperPhotos(car, searchState); }
-    catch (error) { console.warn(`CARMATCH AI: Serper image search failed for ${car.name}:`, cleanString(error?.message, 250)); }
+    try {
+      photos = await searchSerperPhotos(car, searchState);
+    } catch (error) {
+      console.warn(`CARMATCH AI: Serper image search failed for ${car.name}:`, cleanString(error?.message, 250));
+    }
   }
+
   if (!photos.length) {
-    try { photos = await searchCommonsPhotos(car); }
-    catch (error) { console.warn(`CARMATCH AI: Wikimedia image search failed for ${car.name}:`, cleanString(error?.message, 250)); }
+    try {
+      photos = await searchCommonsPhotos(car);
+    } catch (error) {
+      console.warn(`CARMATCH AI: Wikimedia image search failed for ${car.name}:`, cleanString(error?.message, 250));
+    }
   }
+
   if (!photos.length) {
     console.warn("CARMATCH AI: no sufficiently matching photo; returning car without an image", {
-      car: car.name, generation: car.generation, modelYear: car.modelYear
+      car: car.name,
+      generation: car.generation,
+      modelYear: car.modelYear
     });
-    return { ...car, image: "", imageUrl: "", photoSource: "", imageCandidates: [], images: [], photoStatus: "unavailable" };
+
+    return {
+      ...car,
+      image: "",
+      imageUrl: "",
+      photoSource: "",
+      imageCandidates: [],
+      images: [],
+      photoStatus: "unavailable"
+    };
   }
+
   const photo = photos[0];
   const photoIdentityMatched = Boolean(car.generation && generationPhotoMatch(photo.title, car));
   const photoYearMatched = Boolean(car.modelYear && photo.modelYearMatched);
+
   return {
     ...car,
     image: photo.url,
@@ -1744,52 +2171,103 @@ async function findPhotosForCar(car, searchState = null) {
     photoSource: photo.source,
     imageCandidates: photos,
     images: photos,
-    photoStatus: photoIdentityMatched ? "generation_matched" : photoYearMatched ? "model_year_matched" : "model_matched"
+    photoStatus: photoIdentityMatched
+      ? "generation_matched"
+      : photoYearMatched
+        ? "model_year_matched"
+        : "model_matched"
   };
 }
 
 async function supplementIdentitySources(candidates, rawCars, existingSources, searchState = createSearchState()) {
   const seen = new Set(existingSources.map(source => source.url));
+
   const additionsByCandidate = await mapWithConcurrency(candidates, 2, async candidate => {
-    const raw = rawCars.find(item => normalized(`${item?.brand || ""} ${item?.model || ""}`) === normalized(`${candidate.brand} ${candidate.model}`)) || {};
-    const existingForCar = relevantSourcesForCar(candidate, existingSources).filter(source => !isSpeculativeSource(source) && !isLowTrustSource(source));
-    const currentGenerationEvidence = existingForCar.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model))
-      .map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n");
-    const hasGeneration = (raw.generation && verifyGeneration(raw.generation, currentGenerationEvidence)) || inferGenerationFromSources(candidate, existingForCar);
+    const raw = rawCars.find(item =>
+      normalized(`${item?.brand || ""} ${item?.model || ""}`) ===
+      normalized(`${candidate.brand} ${candidate.model}`)
+    ) || {};
+
+    const existingForCar = relevantSourcesForCar(candidate, existingSources)
+      .filter(source => !isSpeculativeSource(source) && !isLowTrustSource(source));
+
+    const currentGenerationEvidence = existingForCar
+      .filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model))
+      .map(source => `${source.title}\n${source.snippet}\n${source.url}`)
+      .join("\n");
+
+    const hasGeneration =
+      (raw.generation && verifyGeneration(raw.generation, currentGenerationEvidence)) ||
+      inferGenerationFromSources(candidate, existingForCar);
+
     const hasYear = inferModelYearFromSources(candidate, existingForCar);
+
     if (hasGeneration && hasYear) return [];
+
     const year = new Date().getUTCFullYear();
+
     const queries = [
       `"${candidate.brand}" "${candidate.model}" official current generation chassis code and explicit model year ${year} ${year + 1} Europe`
     ];
+
     const groups = await mapWithConcurrency(queries, 2, async query => {
-      try { return await searchSources(query, searchState); }
-      catch (error) { console.warn(`CARMATCH AI: identity follow-up search failed for ${candidate.brand} ${candidate.model}:`, cleanString(error?.message, 200)); return []; }
+      try {
+        return await searchSources(query, searchState);
+      } catch (error) {
+        console.warn(
+          `CARMATCH AI: identity follow-up search failed for ${candidate.brand} ${candidate.model}:`,
+          cleanString(error?.message, 200)
+        );
+        return [];
+      }
     });
+
     const byUrl = new Map();
+
     for (const source of groups.flat()) {
-      if (!source?.url || !vehicleMatchesSource(candidate, source) || isSpeculativeSource(source) || isLowTrustSource(source)) continue;
+      if (
+        !source?.url ||
+        !vehicleMatchesSource(candidate, source) ||
+        isSpeculativeSource(source) ||
+        isLowTrustSource(source)
+      ) {
+        continue;
+      }
+
       const old = byUrl.get(source.url);
-      if (!old || (source.snippet || "").length > (old.snippet || "").length) byUrl.set(source.url, source);
+      if (!old || (source.snippet || "").length > (old.snippet || "").length) {
+        byUrl.set(source.url, source);
+      }
     }
-    return [...byUrl.values()].filter(source => !seen.has(source.url) && isTrustedVehicleSource(candidate.brand, source))
+
+    return [...byUrl.values()]
+      .filter(source => !seen.has(source.url) && isTrustedVehicleSource(candidate.brand, source))
       .sort((a, b) => sourceIdentityScore(candidate, b) - sourceIdentityScore(candidate, a))
       .slice(0, MAX_IDENTITY_RESEARCH_SOURCES_PER_CAR);
   });
 
   const combined = [...existingSources];
   const addedUrls = new Set();
+
   let nextId = combined.reduce((max, source) => {
     const n = Number(String(source.id || "").replace(/^S/i, ""));
     return Number.isFinite(n) ? Math.max(max, n) : max;
   }, 0) + 1;
+
   for (const rows of additionsByCandidate) {
     for (const source of rows) {
       if (seen.has(source.url) || addedUrls.has(source.url)) continue;
+
       addedUrls.add(source.url);
-      combined.push({ id: `S${nextId++}`, title: source.title, url: source.url, snippet: source.snippet });
+      combined.push({
+        id: `S${nextId++}`,
+        title: source.title,
+        url: source.url,
+        snippet: source.snippet
+      });
     }
   }
+
   return combined.slice(0, MAX_TOTAL_SOURCES);
 }
 
@@ -1797,39 +2275,77 @@ async function supplementIdentitySources(candidates, rawCars, existingSources, s
 
 async function buildCars(input, searchState = createSearchState()) {
   const generalRows = await searchSources(buildGeneralQuery(input), searchState).catch(error => {
-    console.warn("CARMATCH AI: general web search failed:", { code: error?.code || "SEARCH_ERROR", statusCode: Number(error?.statusCode) || null, message: cleanString(error?.message, 300) });
+    console.warn("CARMATCH AI: general web search failed:", {
+      code: error?.code || "SEARCH_ERROR",
+      statusCode: Number(error?.statusCode) || null,
+      message: cleanString(error?.message, 300)
+    });
+
     if (error?.code === "WEB_SEARCH_UNAVAILABLE") throw error;
     return [];
   });
+
   const generalSources = assignSourceIds(generalRows, 1, 4);
   const rejectedCandidates = [];
+
   let candidates = null;
   let modelSources = [];
   let sourceGroups = [];
   let currentnessPassed = false;
 
-  // Dva pokusy maximum: druhý vyberie náhrady, ak prvý výber nemá dôkaz
-  // aktuálnej európskej ponuky. Zastarané/regionálne modely sa nezobrazia.
+  // Dva pokusy maximum. Druhý pokus vyberie náhradné modely,
+  // ak prvý výber nemá dôkaz aktuálnej európskej ponuky.
   for (let attempt = 0; attempt < 2; attempt++) {
-    const candidateResult = await generateAI(candidatePrompt(input, generalSources, rejectedCandidates), {
-      maxOutputTokens: 850,
-      schema: CANDIDATE_SCHEMA,
-      schemaName: `carmatch_candidates_v42_attempt_${attempt + 1}`
-    });
+    const candidateResult = await generateAI(
+      candidatePrompt(input, generalSources, rejectedCandidates),
+      {
+        maxOutputTokens: 850,
+        schema: CANDIDATE_SCHEMA,
+        schemaName: `carmatch_candidates_v43_attempt_${attempt + 1}`
+      }
+    );
+
     if (!Array.isArray(candidateResult?.cars) || candidateResult.cars.length !== 3) {
       throw new HttpError("AI nedokázala vybrať presne tri kandidátske vozidlá.", 502, "INVALID_CANDIDATES");
     }
+
     const proposed = candidateResult.cars.map((candidate, index) => {
       const brand = canonicalizeBrand(candidate?.brand);
-      const model = cleanString(candidate?.model, 100);
-      if (!brand || !model) throw new HttpError(`Pri kandidátovi č. ${index + 1} chýba značka alebo model.`, 502, "CANDIDATE_IDENTITY_INCOMPLETE");
+      const model = canonicalizeCurrentModelName(brand, candidate?.model);
+
+      if (!brand || !model) {
+        throw new HttpError(
+          `Pri kandidátovi č. ${index + 1} chýba značka alebo model.`,
+          502,
+          "CANDIDATE_IDENTITY_INCOMPLETE"
+        );
+      }
+
       return { brand, model };
     });
-    const unique = new Set(proposed.map(car => normalized(`${car.brand} ${car.model}`)));
-    if (unique.size !== 3) throw new HttpError("AI vybrala duplicitné modely namiesto troch odlišných vozidiel.", 502, "DUPLICATE_CARS");
 
-    const research = await collectModelSources(proposed, generalSources.length + 1, searchState);
-    const invalid = proposed.filter((candidate, index) => !hasCurrentEuropeanEvidence(candidate, research.perCar[index]));
+    const unique = new Set(proposed.map(car =>
+      normalized(`${car.brand} ${car.model}`)
+    ));
+
+    if (unique.size !== 3) {
+      throw new HttpError(
+        "AI vybrala duplicitné modely namiesto troch odlišných vozidiel.",
+        502,
+        "DUPLICATE_CARS"
+      );
+    }
+
+    const research = await collectModelSources(
+      proposed,
+      generalSources.length + 1,
+      searchState
+    );
+
+    const invalid = proposed.filter((candidate, index) =>
+      !hasCurrentEuropeanEvidence(candidate, research.perCar[index])
+    );
+
     if (!invalid.length) {
       candidates = proposed;
       modelSources = research.all;
@@ -1837,14 +2353,28 @@ async function buildCars(input, searchState = createSearchState()) {
       currentnessPassed = true;
       break;
     }
+
     for (const candidate of invalid) {
       const label = `${candidate.brand} ${candidate.model}`;
       if (!rejectedCandidates.includes(label)) rejectedCandidates.push(label);
     }
+
     console.warn("CARMATCH AI: candidate set rejected; current European offer not verified", {
       attempt: attempt + 1,
       rejected: invalid.map(car => `${car.brand} ${car.model}`),
-      evidenceCounts: proposed.map((car, index) => ({ car: `${car.brand} ${car.model}`, relevantSources: (research.perCar[index] || []).filter(source => vehicleMatchesSource(car, source)).length, currentEuropeanProof: hasCurrentEuropeanEvidence(car, research.perCar[index]) }))
+      evidenceCounts: proposed.map((car, index) => ({
+        car: `${car.brand} ${car.model}`,
+        relevantSources: (research.perCar[index] || [])
+          .filter(source => vehicleMatchesSource(car, source))
+          .length,
+        currentOfferSources: (research.perCar[index] || [])
+          .filter(source => isCurrentModelEvidence(car.brand, source, car.model))
+          .length,
+        unavailableEvidenceSources: (research.perCar[index] || [])
+          .filter(source => isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`))
+          .length,
+        currentEuropeanProof: hasCurrentEuropeanEvidence(car, research.perCar[index])
+      }))
     });
   }
 
@@ -1858,17 +2388,30 @@ async function buildCars(input, searchState = createSearchState()) {
   }
 
   const relevantSources = [...generalSources, ...modelSources].slice(0, MAX_TOTAL_SOURCES);
-  const finalResult = await generateAI(detailedPrompt(input, candidates, sourceGroups), {
-    maxOutputTokens: 2400,
-    schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v42"
-  });
 
-  const finalSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
+  const finalResult = await generateAI(
+    detailedPrompt(input, candidates, sourceGroups),
+    {
+      maxOutputTokens: 2400,
+      schema: FINAL_SCHEMA,
+      schemaName: "carmatch_vehicle_results_v43"
+    }
+  );
+
+  const finalSlots = [
+    finalResult?.vehicle1,
+    finalResult?.vehicle2,
+    finalResult?.vehicle3
+  ];
+
   if (finalSlots.some(item => !item || typeof item !== "object" || Array.isArray(item))) {
-    throw new HttpError("AI nevrátila všetky tri pevne priradené dátové bloky vozidiel.", 502, "INVALID_CAR_RESULTS");
+    throw new HttpError(
+      "AI nevrátila všetky tri pevne priradené dátové bloky vozidiel.",
+      502,
+      "INVALID_CAR_RESULTS"
+    );
   }
-  // Identita sa nikdy nepreberá z AI výstupu. Každý slot patrí len svojmu kandidátovi.
+
   const canonicalFinalCars = finalSlots.map((raw, index) => ({
     ...raw,
     brand: candidates[index].brand,
@@ -1876,19 +2419,41 @@ async function buildCars(input, searchState = createSearchState()) {
     name: `${candidates[index].brand} ${candidates[index].model}`
   }));
 
-  const verifiedSources = await supplementIdentitySources(candidates, canonicalFinalCars, relevantSources, searchState);
+  const verifiedSources = await supplementIdentitySources(
+    candidates,
+    canonicalFinalCars,
+    relevantSources,
+    searchState
+  );
+
   const cars = canonicalFinalCars.map((raw, index) => {
-    try { return normalizeCar(raw, candidates[index], verifiedSources, input.filters); }
-    catch (error) {
+    try {
+      return normalizeCar(raw, candidates[index], verifiedSources, input.filters);
+    } catch (error) {
       if (error instanceof HttpError) {
-        const prior = error.details && typeof error.details === "object" && !Array.isArray(error.details) ? error.details : { originalDetails: error.details };
-        error.details = { ...prior, searchProviderFailures: searchFailureSummary(searchState), disabledSearchProviders: { ...searchState.disabled } };
+        const prior =
+          error.details && typeof error.details === "object" && !Array.isArray(error.details)
+            ? error.details
+            : { originalDetails: error.details };
+
+        error.details = {
+          ...prior,
+          searchProviderFailures: searchFailureSummary(searchState),
+          disabledSearchProviders: { ...searchState.disabled }
+        };
       }
+
       throw error;
     }
   });
-  const identities = new Set(cars.map(car => normalized(`${car.brand} ${car.model}`)));
-  if (identities.size !== 3) throw new HttpError("Výsledok obsahuje duplicitné modely.", 502, "DUPLICATE_CARS");
+
+  const identities = new Set(cars.map(car =>
+    normalized(`${car.brand} ${car.model}`)
+  ));
+
+  if (identities.size !== 3) {
+    throw new HttpError("Výsledok obsahuje duplicitné modely.", 502, "DUPLICATE_CARS");
+  }
 
   console.info("CARMATCH AI: technical verification summary", cars.map(car => ({
     car: car.name,
@@ -1904,9 +2469,16 @@ async function buildCars(input, searchState = createSearchState()) {
   })));
 
   validateFilters(cars, input.filters);
+
   const firstPhoto = await findPhotosForCar(cars[0], searchState);
-  const remainingPhotos = await mapWithConcurrency(cars.slice(1), 2, car => findPhotosForCar(car, searchState));
+  const remainingPhotos = await mapWithConcurrency(
+    cars.slice(1),
+    2,
+    car => findPhotosForCar(car, searchState)
+  );
+
   const finalCars = [firstPhoto, ...remainingPhotos];
+
   console.info("CARMATCH AI: final photo summary", finalCars.map(car => ({
     car: car.name,
     photoStatus: car.photoStatus,
@@ -1915,6 +2487,7 @@ async function buildCars(input, searchState = createSearchState()) {
     generationVerified: Boolean(car.generation),
     modelYearVerified: Number.isInteger(car.modelYear)
   })));
+
   return { cars: finalCars, sources: verifiedSources };
 }
 
@@ -1929,6 +2502,7 @@ export default async function handler(req, res) {
   let token = "";
   let consumed = false;
   let remaining = null;
+
   console.info("CARMATCH AI: runtime provider configuration", {
     supabaseUrlConfigured: Boolean(SUPABASE_URL),
     supabaseKeyConfigured: Boolean(SUPABASE_API_KEY),
@@ -1941,19 +2515,45 @@ export default async function handler(req, res) {
 
   try {
     const input = normalizeInput(parseBody(req.body));
-    if (!SUPABASE_URL || !SUPABASE_API_KEY) throw new HttpError("Supabase nie je nakonfigurovaný vo Vercel Environment Variables.", 500, "SUPABASE_CONFIG");
-    if (!GROQ_API_KEY && !OPENROUTER_API_KEY) throw new HttpError("AI poskytovateľ nie je nakonfigurovaný. Nastav GROQ_API_KEY alebo OPENROUTER_API_KEY.", 500, "AI_CONFIG");
-    if (!SERPER_API_KEY && !TAVILY_API_KEY) throw new HttpError("Chýba SERPER_API_KEY alebo TAVILY_API_KEY. Bez webového vyhľadávania nie je možné overovať aktuálne údaje.", 500, "WEB_SEARCH_CONFIG");
-    if (!SERPER_API_KEY) console.warn("CARMATCH AI: SERPER_API_KEY is not available in this deployment; image search will use Wikimedia fallback only.");
+
+    if (!SUPABASE_URL || !SUPABASE_API_KEY) {
+      throw new HttpError(
+        "Supabase nie je nakonfigurovaný vo Vercel Environment Variables.",
+        500,
+        "SUPABASE_CONFIG"
+      );
+    }
+
+    if (!GROQ_API_KEY && !OPENROUTER_API_KEY) {
+      throw new HttpError(
+        "AI poskytovateľ nie je nakonfigurovaný. Nastav GROQ_API_KEY alebo OPENROUTER_API_KEY.",
+        500,
+        "AI_CONFIG"
+      );
+    }
+
+    if (!SERPER_API_KEY && !TAVILY_API_KEY) {
+      throw new HttpError(
+        "Chýba SERPER_API_KEY alebo TAVILY_API_KEY. Bez webového vyhľadávania nie je možné overovať aktuálne údaje.",
+        500,
+        "WEB_SEARCH_CONFIG"
+      );
+    }
+
+    if (!SERPER_API_KEY) {
+      console.warn("CARMATCH AI: SERPER_API_KEY is not available in this deployment; image search will use Wikimedia fallback only.");
+    }
 
     token = bearerToken(req);
     await verifyUser(token);
+
     const quota = await consumeSearch(token);
     consumed = quota.consumed;
     remaining = quota.remaining;
 
     const searchState = createSearchState();
     const result = await buildCars(input, searchState);
+
     return json(res, 200, {
       cars: result.cars,
       sources: result.sources,
@@ -1970,10 +2570,16 @@ export default async function handler(req, res) {
       details: error?.details,
       detailsJson: error?.details ? JSON.stringify(error.details).slice(0, 7000) : undefined
     });
+
     let refund = { refunded: false };
-    if (consumed && token) refund = await refundSearch(token);
+
+    if (consumed && token) {
+      refund = await refundSearch(token);
+    }
+
     const status = Number(error?.statusCode) || 500;
     const message = cleanString(error?.message || "Backend error", 700);
+
     return json(res, status, {
       message,
       error: message,
