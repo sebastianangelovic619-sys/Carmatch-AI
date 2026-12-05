@@ -1,12 +1,12 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v44
+   CARMATCH AI — BACKEND v45
    Kompatibilita: frontend app.js v21
    Endpoint: POST /api/search
    package.json: { "type": "module" }
 
-   ZMENY v44:
+   ZMENY v45:
    - Overovanie aktuálnej ponuky už nie je závislé iba od
      krátkeho textového úryvku vyhľadávača.
    - Pridané bezpečné načítanie oficiálnych európskych stránok
@@ -17,6 +17,11 @@
      a pri neúspechu skúsi až tri sady kandidátov.
    - Dôkazy o ukončení predaja majú prednosť pred starou
      produktovou stránkou alebo starým cenníkom.
+   - Opravené zlyhania Groq JSON Schema: schéma kandidátov už
+     nepoužíva limity dĺžky poľa; presne tri vozidlá kontroluje backend.
+   - Pri chybe schémy sa použije JSON Object režim a následná kontrola dát.
+   - Presnejšie odmietanie nekanonických názvov typu „GLC 350 7-seat“.
+   - Pri live kontrole sa uprednostnia produktové stránky pred archívmi.
    - Zachované API polia pre app.js v21, Supabase limit 5/deň,
      refund pri neúspechu, Groq/OpenRouter, Serper/Tavily,
      validácia technických údajov a filtrovanie fotografií.
@@ -545,8 +550,6 @@ const CANDIDATE_SCHEMA = {
   properties: {
     cars: {
       type: "array",
-      minItems: 3,
-      maxItems: 3,
       items: {
         type: "object",
         properties: { brand: { type: "string" }, model: { type: "string" } },
@@ -617,6 +620,14 @@ function isRateLimitError(error) {
   return Number(error?.statusCode) === 429 || /rate.?limit|too many requests|tokens per minute|quota exceeded/i.test(String(error?.message || ""));
 }
 
+function shouldFallbackToJsonObject(statusCode, data) {
+  if (Number(statusCode) !== 400) return false;
+  const message = normalized(
+    `${data?.error?.message || data?.message || data?.error || ""} ${data?.error?.code || ""}`
+  );
+  return /failed to validate json|generated json does not match|schema validation|json schema|response format.*not supported|structured output.*not supported|does not support.*schema/.test(message);
+}
+
 async function callChat(provider, apiKey, model, prompt, maxTokens, schema, schemaName) {
   const endpoint = provider === "groq"
     ? "https://api.groq.com/openai/v1/chat/completions"
@@ -631,70 +642,102 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
     headers["X-Title"] = "CARMATCH AI";
   }
 
-  const body = {
+  const baseBody = {
     model,
     temperature: 0.1,
     max_tokens: maxTokens,
     messages: [
-      { role: "system", content: "Si presný automobilový rešeršný asistent. Dodrž JSON schému. Neuvádzaj vymyslené fakty." },
+      { role: "system", content: "Si presný automobilový rešeršný asistent. Vráť iba platný JSON objekt. Dodrž požadované názvy polí a typy. Neuvádzaj vymyslené fakty." },
       { role: "user", content: prompt }
-    ],
-    response_format: {
-      type: "json_schema",
-      json_schema: { name: schemaName, strict: true, schema }
+    ]
+  };
+
+  const request = async responseFormat => {
+    let response;
+    try {
+      response = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ...baseBody, response_format: responseFormat })
+      }, AI_TIMEOUT_MS);
+    } catch (error) {
+      const wrapped = new Error(`AI poskytovateľ ${provider} neodpovedal: ${cleanString(error?.message, 250)}`);
+      wrapped.statusCode = 503;
+      wrapped.provider = provider;
+      throw wrapped;
+    }
+
+    const data = await responseJson(response);
+    if (!response.ok) {
+      const message = cleanString(data?.error?.message || data?.message || `${provider} HTTP ${response.status}`, 700);
+      const error = new Error(message);
+      error.statusCode = response.status;
+      error.provider = provider;
+      error.model = model;
+      error.failedGeneration = cleanString(data?.error?.failed_generation || data?.failed_generation || "", 900);
+      error.rawError = cleanString(data?.error?.code || data?.code || "", 120);
+      throw error;
+    }
+
+    const choice = data?.choices?.[0];
+    const content = choice?.message?.content;
+    if (typeof content !== "string" || !content.trim()) {
+      const error = new Error(`${provider} vrátil prázdnu odpoveď.`);
+      error.statusCode = 502;
+      error.provider = provider;
+      throw error;
+    }
+    if (choice?.finish_reason === "length") {
+      const error = new Error(`${provider} skrátil odpoveď pred dokončením JSON.`);
+      error.statusCode = 502;
+      error.code = "AI_OUTPUT_TRUNCATED";
+      error.provider = provider;
+      throw error;
+    }
+
+    try {
+      return extractJson(content);
+    } catch (error) {
+      error.statusCode = 502;
+      error.code = "AI_INVALID_JSON";
+      error.provider = provider;
+      error.model = model;
+      throw error;
     }
   };
 
-  let response;
-  try {
-    response = await fetchWithTimeout(endpoint, { method: "POST", headers, body: JSON.stringify(body) }, AI_TIMEOUT_MS);
-  } catch (error) {
-    const wrapped = new Error(`AI poskytovateľ ${provider} neodpovedal: ${cleanString(error?.message, 250)}`);
-    wrapped.statusCode = 503;
-    wrapped.provider = provider;
-    throw wrapped;
-  }
-
-  const data = await responseJson(response);
-  if (!response.ok) {
-    const error = new Error(cleanString(data?.error?.message || data?.message || `${provider} HTTP ${response.status}`, 700));
-    error.statusCode = response.status;
-    error.provider = provider;
-    error.model = model;
-    throw error;
-  }
-
-  const choice = data?.choices?.[0];
-  const content = choice?.message?.content;
-  if (typeof content !== "string" || !content.trim()) {
-    const error = new Error(`${provider} vrátil prázdnu odpoveď.`);
-    error.statusCode = 502;
-    error.provider = provider;
-    throw error;
-  }
-  if (choice?.finish_reason === "length") {
-    const error = new Error(`${provider} skrátil odpoveď pred dokončením JSON.`);
-    error.statusCode = 502;
-    error.code = "AI_OUTPUT_TRUNCATED";
-    error.provider = provider;
-    throw error;
-  }
+  const structuredFormat = {
+    type: "json_schema",
+    json_schema: { name: schemaName, strict: true, schema }
+  };
 
   try {
-    return extractJson(content);
+    return await request(structuredFormat);
   } catch (error) {
-    error.statusCode = 502;
-    error.code = "AI_INVALID_JSON";
-    error.provider = provider;
-    error.model = model;
-    throw error;
+    if (!shouldFallbackToJsonObject(error?.statusCode, {
+      error: { message: error?.message, code: error?.rawError }
+    })) {
+      throw error;
+    }
+
+    console.warn("CARMATCH AI: structured JSON schema failed; retrying with JSON Object mode", {
+      provider,
+      model,
+      statusCode: Number(error?.statusCode) || null,
+      message: cleanString(error?.message, 260),
+      failedGenerationPreview: cleanString(error?.failedGeneration, 350) || undefined
+    });
+
+    // JSON Object mode is a compatibility fallback only. The caller still
+    // validates candidate count, fixed vehicle slots and all factual fields.
+    return await request({ type: "json_object" });
   }
 }
 
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 2200));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v44";
+  const schemaName = options.schemaName || "carmatch_response_v45";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -1065,8 +1108,8 @@ function modelResearchQueries(candidate) {
 function candidatePrompt(input, generalSources, rejected) {
   const year = new Date().getUTCFullYear();
   const evidence = generalSources.map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
-  const excluded = rejected.length ? `\nZnova nevyberaj tieto nedostatočne overené modely: ${rejected.join("; ")}.` : "";
-  return `Vyber presne TRI odlišné sériové automobily pre slovenského zákazníka. Vráť iba JSON podľa schémy.\nDátum: ${new Date().toISOString().slice(0, 10)}; aktuálny rok: ${year}.\nPožiadavka: ${input.naturalLanguage || "Používateľ zadal iba filtre."}\nFiltre: ${JSON.stringify(input.filters)}\nVšeobecné zdroje:\n${evidence || "Žiadne."}${excluded}\n\nPravidlá: uprednostni aktuálne objednateľné nové autá na európskom trhu, nie bazárové alebo ukončené modely. Vyber modely, ktoré majú oficiálnu európsku stránku výrobcu. Nepoužívaj čínske, americké ani iné regionálne verzie, ktoré sa nepredávajú v Európe. Nezamieňaj dlhý rázvor, odvodený model ani inú karosériu. Rešpektuj všetky filtre vrátane rozpočtu a vylúčených značiek. Žiadne koncepty, prototypy ani pripravované generácie. Použi kanonický názov značky a presný obchodný názov modelu. Ak nevieš, či sa model aktuálne predáva v Európe, vyber lepšie doložený model. Neuvádzaj technické údaje ani rok. Bez textu mimo JSON.`;
+  const excluded = rejected.length ? `\nZnova nevyberaj tieto nedostatočne overené alebo nekanonické názvy modelov: ${rejected.join("; ")}.` : "";
+  return `Vyber presne TRI odlišné sériové automobily pre slovenského zákazníka. Vráť iba platný JSON objekt v tvare {"cars":[{"brand":"značka","model":"oficiálny názov modelu"},{"brand":"značka","model":"oficiálny názov modelu"},{"brand":"značka","model":"oficiálny názov modelu"}]}. Pole cars musí mať presne tri položky.\nDátum: ${new Date().toISOString().slice(0, 10)}; aktuálny rok: ${year}.\nPožiadavka: ${input.naturalLanguage || "Používateľ zadal iba filtre."}\nFiltre: ${JSON.stringify(input.filters)}\nVšeobecné zdroje:\n${evidence || "Žiadne."}${excluded}\n\nPravidlá výberu: vyber modely, ktoré skutočne spĺňajú zadanie a všetky filtre. Pri filtri počtu sedadiel over, že daný model/karoséria má požadovaný počet sedadiel; nesmieš ho iba dopísať do názvu. Pole model musí obsahovať iba oficiálny názov modelového radu, nie počet miest, výkon, objem motora, výbavu ani marketingový opis (napríklad nepíš „GLC 350 7-seat“, ale iba reálny oficiálny názov modelu). Ak si nie si istý počtom sedadiel, vyber iný model. Uprednostni nové autá, ktoré sa aktuálne dajú objednať v Európe, nie bazárové alebo ukončené modely. Vyber iba modely s oficiálnou európskou stránkou výrobcu. Nepoužívaj čínske, americké ani iné regionálne verzie, ktoré sa nepredávajú v Európe. Nezamieňaj dlhý rázvor, odvodený model ani inú karosériu. Žiadne koncepty, prototypy ani pripravované generácie. Použi kanonický názov značky a presný obchodný názov modelového radu. Ak nevieš, či sa model aktuálne predáva v Európe, vyber lepšie doložený model. Neuvádzaj technické údaje ani rok. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- OFFICIAL PAGE LIVE CHECK ---------------------------- */
@@ -1181,8 +1224,19 @@ async function enrichOfficialSources(candidate, sources) {
   const candidates = sources
     .filter(source => isOfficialManufacturerSource(candidate.brand, source) && isEuropeanManufacturerSource(candidate.brand, source))
     .filter(source => vehicleMatchesSource(candidate, source) || modelMatchesText(candidate.model, source.url))
-    .sort((a, b) => sourceScore(candidate, b) - sourceScore(candidate, a))
-    .slice(0, 3);
+    .sort((a, b) => {
+      const liveCheckPriority = source => {
+        const body = `${source.title || ""} ${source.snippet || ""}`;
+        let score = sourceScore(candidate, source);
+        if (isProductPagePath(source.url)) score += 35;
+        if (hasCurrentSalePhrase(body) || hasOfficialOfferPhrase(body)) score += 25;
+        if (isExplicitModelUnavailable(body) || source.liveUnavailable === true) score -= 90;
+        if (isMediaOrArchive(source)) score -= 25;
+        return score;
+      };
+      return liveCheckPriority(b) - liveCheckPriority(a);
+    })
+    .slice(0, 5);
 
   const checked = await mapWithConcurrency(candidates, 2, source => verifyOfficialPage(candidate, source));
   const merged = [...sources];
@@ -1272,7 +1326,8 @@ function detailedPrompt(input, candidates, sourceGroups) {
         : "Bez použiteľných zdrojov.");
   }).join("\n\n==============================\n\n");
 
-  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba JSON presne podľa schémy.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z európskeho zdroja a pre konkrétnu verziu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len relevantné ID zdrojov daného auta. Neznáme textové údaje označ Neoverené, neznáme čísla a generáciu/rok null. Údržbu neodhaduj. Pros/cons daj iba ak sú doložené, inak prázdne polia. Bez textu mimo JSON.`;
+  const fields = Object.keys(FINAL_CAR_SCHEMA.properties).join(", ");
+  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z európskeho zdroja a pre konkrétnu verziu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len relevantné ID zdrojov daného auta. Neznáme textové údaje označ Neoverené, neznáme čísla a generáciu/rok null. Údržbu neodhaduj. Pros/cons daj iba ak sú doložené, inak prázdne polia. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- FACT VALIDATION ---------------------------- */
@@ -1790,7 +1845,7 @@ async function buildCars(input, state) {
     const proposedResult = await generateAI(candidatePrompt(input, generalSources, rejected), {
       maxOutputTokens: 1000,
       schema: CANDIDATE_SCHEMA,
-      schemaName: `carmatch_candidates_v44_${attempt + 1}`
+      schemaName: `carmatch_candidates_v45_${attempt + 1}`
     });
 
     if (!Array.isArray(proposedResult?.cars) || proposedResult.cars.length !== 3) {
@@ -1806,6 +1861,22 @@ async function buildCars(input, state) {
 
     const identities = new Set(proposed.map(car => normalized(`${car.brand} ${car.model}`)));
     if (identities.size !== 3) throw new HttpError("AI vybrala duplicitné modely namiesto troch odlišných vozidiel.", 502, "DUPLICATE_CARS");
+
+    const nonCanonical = proposed.filter(car =>
+      /\b\d+\s*[- ]?\s*(?:seat|seater|seats|miestne|miestny)\b/i.test(car.model) ||
+      /\b(?:7|seven|six|sixth|five|five-seat)\s*[- ]?\s*(?:seat|seater)\b/i.test(car.model)
+    );
+    if (nonCanonical.length) {
+      for (const car of nonCanonical) {
+        const label = `${car.brand} ${car.model}`;
+        if (!rejected.includes(label)) rejected.push(label);
+      }
+      console.warn("CARMATCH AI: rejected non-canonical candidate names", {
+        attempt: attempt + 1,
+        rejected: nonCanonical.map(car => `${car.brand} ${car.model}`)
+      });
+      continue;
+    }
 
     const research = await collectModelSources(proposed, generalSources.length + 1, state);
     const invalid = proposed.filter((candidate, index) => !hasCurrentEuropeanEvidence(candidate, research.perCar[index]));
@@ -1847,7 +1918,7 @@ async function buildCars(input, state) {
   const finalResult = await generateAI(detailedPrompt(input, candidates, perCarSources), {
     maxOutputTokens: 3000,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v44"
+    schemaName: "carmatch_vehicle_results_v45"
   });
 
   const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
@@ -1954,7 +2025,7 @@ export default async function handler(req, res) {
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI backend error:", {
+    console.error("CARMATCH AI v45 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
