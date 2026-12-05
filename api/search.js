@@ -1,12 +1,27 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v45
+   CARMATCH AI — BACKEND v46
    Kompatibilita: frontend app.js v21
    Endpoint: POST /api/search
    package.json: { "type": "module" }
 
-   ZMENY v45:
+   ZMENY v46:
+   - Pridaný tretí Groq fallback qwen/qwen3.8-27b, ktorý aktuálne
+     podporuje Structured Outputs podľa dokumentácie Groq.
+   - Pri probléme so schémou sa skúsi JSON Object a následne aj
+     obyčajný textový režim bez response_format; JSON sa vždy parsuje
+     a výsledná štruktúra sa ďalej kontroluje backendom.
+   - Pre GPT-OSS a Qwen sa nastaví nízka reasoning_effort, aby
+     krátke JSON úlohy nemíňali výstupný rozpočet na dlhé uvažovanie.
+   - Doplnené podrobnejšie diagnostické logy poskytovateľa, HTTP kódu,
+     finish_reason a bezpečne skrátenej ukážky odmietnutého výstupu.
+   - Nullable polia vo finálnej schéme používajú anyOf, nie pole type,
+     pre kompatibilitu so subsetom JSON Schema podporovaným Groq.
+   - OpenRouter má kratší samostatný timeout, aby jeho nečinné free
+     routovanie nezdržovalo celý Vercel request.
+
+   ZMENY v45 (zachované):
    - Overovanie aktuálnej ponuky už nie je závislé iba od
      krátkeho textového úryvku vyhľadávača.
    - Pridané bezpečné načítanie oficiálnych európskych stránok
@@ -43,7 +58,8 @@ const AUTH_TIMEOUT_MS = 8000;
 const RPC_TIMEOUT_MS = 8000;
 const SEARCH_TIMEOUT_MS = 11000;
 const IMAGE_TIMEOUT_MS = 10000;
-const AI_TIMEOUT_MS = 26000;
+const AI_TIMEOUT_MS = 18000;
+const OPENROUTER_TIMEOUT_MS = 9000;
 const OFFICIAL_PAGE_TIMEOUT_MS = 7000;
 const MAX_OFFICIAL_PAGE_BYTES = 1_300_000;
 
@@ -565,8 +581,8 @@ const CANDIDATE_SCHEMA = {
 const FINAL_CAR_SCHEMA = {
   type: "object",
   properties: {
-    generation: { type: ["string", "null"] },
-    modelYear: { type: ["integer", "null"] },
+    generation: { anyOf: [{ type: "string" }, { type: "null" }] },
+    modelYear: { anyOf: [{ type: "integer" }, { type: "null" }] },
     trim: { type: "string" },
     body: { type: "string" },
     price: { type: "string" },
@@ -574,12 +590,12 @@ const FINAL_CAR_SCHEMA = {
     power: { type: "string" },
     engine: { type: "string" },
     consumptionWltp: { type: "string" },
-    seats: { type: ["integer", "null"] },
-    trunkLiters: { type: ["number", "null"] },
+    seats: { anyOf: [{ type: "integer" }, { type: "null" }] },
+    trunkLiters: { anyOf: [{ type: "number" }, { type: "null" }] },
     drivetrain: { type: "string" },
     fuel: { type: "string" },
     transmission: { type: "string" },
-    lengthMm: { type: ["integer", "null"] },
+    lengthMm: { anyOf: [{ type: "integer" }, { type: "null" }] },
     reason: { type: "string" },
     pros: { type: "array", items: { type: "string" } },
     cons: { type: "array", items: { type: "string" } },
@@ -642,56 +658,112 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
     headers["X-Title"] = "CARMATCH AI";
   }
 
-  const baseBody = {
-    model,
-    temperature: 0.1,
-    max_tokens: maxTokens,
-    messages: [
-      { role: "system", content: "Si presný automobilový rešeršný asistent. Vráť iba platný JSON objekt. Dodrž požadované názvy polí a typy. Neuvádzaj vymyslené fakty." },
-      { role: "user", content: prompt }
-    ]
-  };
+  const baseMessages = [
+    {
+      role: "system",
+      content: "Si presný automobilový rešeršný asistent. Vráť iba jeden platný JSON objekt, bez Markdownu a bez textu pred alebo za JSON. Dodrž požadované názvy polí a typy. Neuvádzaj vymyslené fakty."
+    },
+    { role: "user", content: prompt }
+  ];
 
-  const request = async responseFormat => {
+  const request = async (responseFormat, mode = "normal") => {
+    const messages = mode === "plain"
+      ? [
+          {
+            role: "system",
+            content: "VÝSTUP MUSÍ BYŤ JEDEN PLATNÝ JSON OBJEKT. Nepíš vysvetlenie, analýzu, Markdown ani text mimo objektu. Začni znakom { a skonči znakom }."
+          },
+          ...baseMessages
+        ]
+      : baseMessages;
+
+    const body = {
+      model,
+      temperature: 0.1,
+      max_tokens: maxTokens,
+      messages
+    };
+
+    // GPT-OSS a Qwen na Groq podporujú reasoning_effort.
+    // Nízka úroveň je vhodná pre krátke extrakčné/JSON úlohy.
+    if (provider === "groq" && /(?:gpt-oss|qwen3\.8)/i.test(model)) {
+      body.reasoning_effort = "low";
+    }
+
+    // V treťom fallbacku response_format úplne vynecháme.
+    // Výstup sa aj tak parsuje a následne validuje aplikačnou logikou.
+    if (responseFormat) body.response_format = responseFormat;
+
     let response;
     try {
-      response = await fetchWithTimeout(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ ...baseBody, response_format: responseFormat })
-      }, AI_TIMEOUT_MS);
+      response = await fetchWithTimeout(
+        endpoint,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body)
+        },
+        provider === "openrouter" ? OPENROUTER_TIMEOUT_MS : AI_TIMEOUT_MS
+      );
     } catch (error) {
       const wrapped = new Error(`AI poskytovateľ ${provider} neodpovedal: ${cleanString(error?.message, 250)}`);
       wrapped.statusCode = 503;
       wrapped.provider = provider;
+      wrapped.model = model;
+      wrapped.requestMode = mode;
       throw wrapped;
     }
 
     const data = await responseJson(response);
     if (!response.ok) {
-      const message = cleanString(data?.error?.message || data?.message || `${provider} HTTP ${response.status}`, 700);
+      const errorObject = data?.error && typeof data.error === "object" ? data.error : {};
+      const message = cleanString(
+        errorObject.message || data?.message || (typeof data?.error === "string" ? data.error : "") || `${provider} HTTP ${response.status}`,
+        700
+      );
       const error = new Error(message);
       error.statusCode = response.status;
       error.provider = provider;
       error.model = model;
-      error.failedGeneration = cleanString(data?.error?.failed_generation || data?.failed_generation || "", 900);
-      error.rawError = cleanString(data?.error?.code || data?.code || "", 120);
+      error.requestMode = mode;
+      error.failedGeneration = cleanString(
+        errorObject.failed_generation || errorObject.failedGeneration || data?.failed_generation || data?.failedGeneration || "",
+        1200
+      );
+      error.rawError = cleanString(errorObject.code || data?.code || "", 120);
+      error.rawType = cleanString(errorObject.type || data?.type || "", 120);
+      error.rawParam = cleanString(errorObject.param || data?.param || "", 120);
       throw error;
     }
 
     const choice = data?.choices?.[0];
-    const content = choice?.message?.content;
-    if (typeof content !== "string" || !content.trim()) {
+    const rawContent = choice?.message?.content;
+    const content = typeof rawContent === "string"
+      ? rawContent
+      : Array.isArray(rawContent)
+        ? rawContent.map(part => typeof part === "string" ? part : cleanString(part?.text || part?.content || "", 20000)).join("\n")
+        : "";
+
+    if (!content.trim()) {
       const error = new Error(`${provider} vrátil prázdnu odpoveď.`);
       error.statusCode = 502;
       error.provider = provider;
+      error.model = model;
+      error.requestMode = mode;
+      error.finishReason = choice?.finish_reason || null;
+      error.usage = data?.usage || null;
       throw error;
     }
+
     if (choice?.finish_reason === "length") {
       const error = new Error(`${provider} skrátil odpoveď pred dokončením JSON.`);
       error.statusCode = 502;
       error.code = "AI_OUTPUT_TRUNCATED";
       error.provider = provider;
+      error.model = model;
+      error.requestMode = mode;
+      error.finishReason = choice?.finish_reason || null;
+      error.usage = data?.usage || null;
       throw error;
     }
 
@@ -702,6 +774,10 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
       error.code = "AI_INVALID_JSON";
       error.provider = provider;
       error.model = model;
+      error.requestMode = mode;
+      error.finishReason = choice?.finish_reason || null;
+      error.usage = data?.usage || null;
+      error.contentPreview = cleanString(content, 900);
       throw error;
     }
   };
@@ -712,39 +788,65 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
   };
 
   try {
-    return await request(structuredFormat);
-  } catch (error) {
-    if (!shouldFallbackToJsonObject(error?.statusCode, {
-      error: { message: error?.message, code: error?.rawError }
+    return await request(structuredFormat, "schema");
+  } catch (schemaError) {
+    if (!shouldFallbackToJsonObject(schemaError?.statusCode, {
+      error: { message: schemaError?.message, code: schemaError?.rawError }
     })) {
-      throw error;
+      throw schemaError;
     }
 
-    console.warn("CARMATCH AI: structured JSON schema failed; retrying with JSON Object mode", {
+    console.warn("CARMATCH AI: structured JSON schema failed; trying JSON Object mode", {
       provider,
       model,
-      statusCode: Number(error?.statusCode) || null,
-      message: cleanString(error?.message, 260),
-      failedGenerationPreview: cleanString(error?.failedGeneration, 350) || undefined
+      statusCode: Number(schemaError?.statusCode) || null,
+      code: schemaError?.rawError || null,
+      type: schemaError?.rawType || null,
+      message: cleanString(schemaError?.message, 300),
+      failedGenerationPreview: cleanString(schemaError?.failedGeneration, 350) || undefined
     });
 
-    // JSON Object mode is a compatibility fallback only. The caller still
-    // validates candidate count, fixed vehicle slots and all factual fields.
-    return await request({ type: "json_object" });
+    try {
+      return await request({ type: "json_object" }, "json_object");
+    } catch (jsonObjectError) {
+      // Some model/provider combinations reject constrained JSON generation
+      // even in JSON Object mode. Make one final ordinary chat request;
+      // extractJson() still requires a parseable JSON object.
+      console.warn("CARMATCH AI: JSON Object mode failed; retrying without response_format", {
+        provider,
+        model,
+        statusCode: Number(jsonObjectError?.statusCode) || null,
+        code: jsonObjectError?.rawError || jsonObjectError?.code || null,
+        message: cleanString(jsonObjectError?.message, 300),
+        failedGenerationPreview: cleanString(jsonObjectError?.failedGeneration, 350) || undefined
+      });
+
+      try {
+        return await request(null, "plain");
+      } catch (plainError) {
+        plainError.previousJsonErrors = [
+          cleanString(schemaError?.message, 240),
+          cleanString(jsonObjectError?.message, 240)
+        ];
+        throw plainError;
+      }
+    }
   }
 }
 
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 2200));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v45";
+  const schemaName = options.schemaName || "carmatch_response_v46";
   const errors = [];
 
   if (GROQ_API_KEY) {
     const models = [...new Set([
       process.env.GROQ_MODEL || "openai/gpt-oss-120b",
-      process.env.GROQ_FALLBACK_MODEL || "openai/gpt-oss-20b"
-    ])];
+      process.env.GROQ_FALLBACK_MODEL || "openai/gpt-oss-20b",
+      process.env.GROQ_THIRD_FALLBACK_MODEL || "qwen/qwen3.8-27b"
+    ].map(value => cleanString(value, 120)).filter(Boolean))];
+
     for (const model of models) {
       try {
         const result = await callChat("groq", GROQ_API_KEY, model, prompt, maxTokens, schema, schemaName);
@@ -755,7 +857,13 @@ async function generateAI(prompt, options = {}) {
         console.error("CARMATCH AI: Groq model failed", {
           model,
           statusCode: Number(error?.statusCode) || null,
+          code: error?.rawError || error?.code || null,
+          type: error?.rawType || null,
+          requestMode: error?.requestMode || null,
+          finishReason: error?.finishReason || null,
           rateLimited: isRateLimitError(error),
+          usage: error?.usage || null,
+          previousJsonErrors: error?.previousJsonErrors || undefined,
           message: cleanString(error?.message, 300)
         });
         if (isRateLimitError(error) || [401, 403].includes(Number(error?.statusCode))) break;
@@ -765,7 +873,7 @@ async function generateAI(prompt, options = {}) {
 
   if (OPENROUTER_API_KEY) {
     const models = (process.env.OPENROUTER_MODELS || "openrouter/free,nvidia/nemotron-3.5-super-vl:free,baidu/ernie-5.5-flash-preview:free")
-      .split(",").map(item => item.trim()).filter(Boolean).slice(0, 4);
+      .split(",").map(item => item.trim()).filter(Boolean).slice(0, 3);
     for (const model of models) {
       try {
         const result = await callChat("openrouter", OPENROUTER_API_KEY, model, prompt, maxTokens, schema, schemaName);
@@ -776,6 +884,10 @@ async function generateAI(prompt, options = {}) {
         console.error("CARMATCH AI: OpenRouter model failed", {
           model,
           statusCode: Number(error?.statusCode) || null,
+          code: error?.rawError || error?.code || null,
+          type: error?.rawType || null,
+          requestMode: error?.requestMode || null,
+          previousJsonErrors: error?.previousJsonErrors || undefined,
           message: cleanString(error?.message, 300)
         });
         if ([401, 403].includes(Number(error?.statusCode))) break;
@@ -784,10 +896,10 @@ async function generateAI(prompt, options = {}) {
   }
 
   throw new HttpError(
-    errors.length ? `Nepodarilo sa získať platnú odpoveď od AI. ${errors.slice(-4).join(" | ")}` : "Chýba GROQ_API_KEY aj OPENROUTER_API_KEY vo Vercel Environment Variables.",
+    errors.length ? `Nepodarilo sa získať platnú odpoveď od AI. ${errors.slice(-5).join(" | ")}` : "Chýba GROQ_API_KEY aj OPENROUTER_API_KEY vo Vercel Environment Variables.",
     502,
     "AI_UNAVAILABLE",
-    errors.slice(-5)
+    errors.slice(-8)
   );
 }
 
@@ -1845,7 +1957,7 @@ async function buildCars(input, state) {
     const proposedResult = await generateAI(candidatePrompt(input, generalSources, rejected), {
       maxOutputTokens: 1000,
       schema: CANDIDATE_SCHEMA,
-      schemaName: `carmatch_candidates_v45_${attempt + 1}`
+      schemaName: `carmatch_candidates_v46_${attempt + 1}`
     });
 
     if (!Array.isArray(proposedResult?.cars) || proposedResult.cars.length !== 3) {
@@ -1918,7 +2030,7 @@ async function buildCars(input, state) {
   const finalResult = await generateAI(detailedPrompt(input, candidates, perCarSources), {
     maxOutputTokens: 3000,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v45"
+    schemaName: "carmatch_vehicle_results_v46"
   });
 
   const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
@@ -2025,7 +2137,7 @@ export default async function handler(req, res) {
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v45 backend error:", {
+    console.error("CARMATCH AI v46 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
