@@ -1,10 +1,21 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v49
+   CARMATCH AI — BACKEND v50
    Kompatibilita: frontend app.js v21
    Endpoint: POST /api/search
    package.json: { "type": "module" }
+
+   ZMENY v50:
+   - Úspešne overené modely sa uchovávajú medzi pokusmi; ďalšie pokusy
+     dopĺňajú iba chýbajúce autá namiesto opätovného preverovania všetkých.
+   - Kandidát s nekanonickým názvom alebo duplicitou už nezahodí celý pokus.
+   - Zamietnuté modely sa v rámci jedného requestu znovu nepreverujú.
+   - Rozšírené až na štyri cielené pokusy; počet rešerší sa prispôsobuje
+     počtu chýbajúcich vozidiel a pridáva najviac jeden záložný kandidát.
+   - Opravené diagnostické počítanie aktuálnej slovenskej ponuky pre
+     explicitne vylúčené modely (napr. Volkswagen Tiguan Allspace).
+   - Timeout živého načítania sa loguje samostatne a s presnou dĺžkou.
 
    ZMENY v49:
    - Predĺžený timeout živého overovania oficiálnych stránok na 12 sekúnd.
@@ -85,6 +96,7 @@ const AI_TIMEOUT_MS = 18000;
 const OPENROUTER_TIMEOUT_MS = 6500;
 const OFFICIAL_PAGE_TIMEOUT_MS = 12000;
 const OFFICIAL_PAGE_CHECK_CONCURRENCY = 3;
+const MAX_CANDIDATE_ATTEMPTS = 4;
 const MAX_OFFICIAL_PAGE_BYTES = 1_300_000;
 
 const SUPABASE_URL = String(process.env.SUPABASE_URL || "").replace(/\/+$/, "");
@@ -215,7 +227,12 @@ function safeHttpsUrl(value) {
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
   try {
     const response = await fetch(url, { ...options, signal: controller.signal });
     const originalText = response.text.bind(response);
@@ -228,6 +245,14 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
       value: async () => {
         try {
           return await originalText();
+        } catch (error) {
+          if (timedOut) {
+            const timeoutError = new Error(`Čítanie odpovede prekročilo časový limit ${timeoutMs} ms.`);
+            timeoutError.name = "TimeoutError";
+            timeoutError.code = "FETCH_TIMEOUT";
+            throw timeoutError;
+          }
+          throw error;
         } finally {
           clearTimeout(timer);
         }
@@ -236,6 +261,12 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
     return response;
   } catch (error) {
     clearTimeout(timer);
+    if (timedOut) {
+      const timeoutError = new Error(`Požiadavka prekročila časový limit ${timeoutMs} ms.`);
+      timeoutError.name = "TimeoutError";
+      timeoutError.code = "FETCH_TIMEOUT";
+      throw timeoutError;
+    }
     throw error;
   }
 }
@@ -871,7 +902,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v49";
+  const schemaName = options.schemaName || "carmatch_response_v50";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -1178,6 +1209,7 @@ function isMediaOrArchive(source) {
 
 function isCurrentModelEvidence(brand, source, model) {
   if (!source || !model) return false;
+  if (isKnownReplacedModel({ brand, model })) return false;
   if (!isOfficialManufacturerSource(brand, source) || !isEuropeanManufacturerSource(brand, source)) return false;
   if (!isSlovakManufacturerSource(brand, source)) return false;
   if (isSpeculativeSource(source) || isMediaOrArchive(source)) return false;
@@ -1271,11 +1303,16 @@ function modelResearchQueries(candidate) {
   ];
 }
 
-function candidatePrompt(input, generalSources, rejected) {
+function candidatePrompt(input, generalSources, rejected, verifiedCandidates = []) {
   const year = new Date().getUTCFullYear();
   const evidence = generalSources.map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
-  const excluded = rejected.length ? `\nZnova nevyberaj tieto nedostatočne overené alebo nekanonické názvy modelov: ${rejected.join("; ")}.` : "";
-  return `Vyber presne TRI odlišné sériové automobily pre slovenského zákazníka. Vráť iba platný JSON objekt v tvare {"cars":[{"brand":"značka","model":"oficiálny názov modelu"},{"brand":"značka","model":"oficiálny názov modelu"},{"brand":"značka","model":"oficiálny názov modelu"}]}. Pole cars musí mať presne tri položky.\nDátum: ${new Date().toISOString().slice(0, 10)}; aktuálny rok: ${year}.\nPožiadavka: ${input.naturalLanguage || "Používateľ zadal iba filtre."}\nFiltre: ${JSON.stringify(input.filters)}\nVšeobecné zdroje:\n${evidence || "Žiadne."}${excluded}\n\nPravidlá výberu: vyber modely, ktoré skutočne spĺňajú zadanie a všetky filtre. Pri filtri počtu sedadiel over, že daný model/karoséria má požadovaný počet sedadiel; nesmieš ho iba dopísať do názvu. Pole model musí obsahovať iba oficiálny názov modelového radu, nie počet miest, výkon, objem motora, výbavu ani marketingový opis (napríklad nepíš „GLC 350 7-seat“, ale iba reálny oficiálny názov modelu). Ak si nie si istý počtom sedadiel, vyber iný model. Uprednostni nové autá, ktoré sa aktuálne dajú objednať v Európe, nie bazárové alebo ukončené modely. Vyber iba modely s oficiálnou európskou stránkou výrobcu. Nepoužívaj čínske, americké ani iné regionálne verzie, ktoré sa nepredávajú v Európe. Nezamieňaj dlhý rázvor, odvodený model ani inú karosériu. Žiadne koncepty, prototypy ani pripravované generácie. Použi kanonický názov značky a presný obchodný názov modelového radu. Ak nevieš, či sa model aktuálne predáva v Európe, vyber lepšie doložený model. Neuvádzaj technické údaje ani rok. Bez textu mimo JSON.`;
+  const excluded = rejected.length
+    ? `\nZnova nevyberaj tieto už zamietnuté alebo nekanonické názvy modelov: ${rejected.join("; ")}.`
+    : "";
+  const locked = verifiedCandidates.length
+    ? `\nUŽ OVERENÉ A UZAMKNUTÉ VOZIDLÁ — MUSIA ZOSTAŤ VO VÝSLEDNOM ZOZNAME A NESMÚ SA NAHRADIŤ: ${verifiedCandidates.map(car => `${car.brand} ${car.model}`).join("; ")}. Vráť ich v rovnakom poradí ako prvé položky a vyber iba chýbajúce náhradné vozidlá.`
+    : "";
+  return `Vyber presne TRI odlišné sériové automobily pre slovenského zákazníka. Vráť iba platný JSON objekt v tvare {"cars":[{"brand":"značka","model":"oficiálny názov modelu"},{"brand":"značka","model":"oficiálny názov modelu"},{"brand":"značka","model":"oficiálny názov modelu"}]}. Pole cars musí mať presne tri položky.\nDátum: ${new Date().toISOString().slice(0, 10)}; aktuálny rok: ${year}.\nPožiadavka: ${input.naturalLanguage || "Používateľ zadal iba filtre."}\nFiltre: ${JSON.stringify(input.filters)}\nVšeobecné zdroje:\n${evidence || "Žiadne."}${locked}${excluded}\n\nPravidlá výberu: vyber modely, ktoré skutočne spĺňajú zadanie a všetky filtre. Pri filtri počtu sedadiel over, že daný model/karoséria má požadovaný počet sedadiel; nesmieš ho iba dopísať do názvu. Pole model musí obsahovať iba oficiálny názov modelového radu, nie počet miest, výkon, objem motora, výbavu ani marketingový opis (napríklad nepíš „GLC 350 7-seat“, ale iba reálny oficiálny názov modelu). Ak si nie si istý počtom sedadiel, vyber iný model. Uprednostni nové autá, ktoré sa aktuálne dajú objednať na Slovensku a v Európe, nie bazárové alebo ukončené modely. Vyber iba modely s oficiálnou európskou stránkou výrobcu a slovenským oficiálnym zdrojom ponuky. Nepoužívaj čínske, americké ani iné regionálne verzie, ktoré sa nepredávajú v Európe. Nezamieňaj dlhý rázvor, odvodený model ani inú karosériu. Žiadne koncepty, prototypy ani pripravované generácie. Použi kanonický názov značky a presný obchodný názov modelového radu. Už overené vozidlá zachovaj doslova a bez zmeny identity. Ak nevieš, či sa model aktuálne predáva na Slovensku, vyber lepšie doložený model. Neuvádzaj technické údaje ani rok. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- OFFICIAL PAGE LIVE CHECK ---------------------------- */
@@ -1400,6 +1437,9 @@ async function verifyOfficialPage(candidate, source) {
     console.info("CARMATCH AI: official page could not be live-checked", {
       car: `${candidate.brand} ${candidate.model}`,
       host: sourceHost(source),
+      timedOut: error?.code === "FETCH_TIMEOUT" || error?.name === "TimeoutError",
+      timeoutMs: OFFICIAL_PAGE_TIMEOUT_MS,
+      code: cleanString(error?.code || error?.name || "FETCH_ERROR", 80),
       message: cleanString(error?.message, 180)
     });
     return null;
@@ -1473,14 +1513,16 @@ async function collectModelSources(candidates, firstId, searchState) {
     const enriched = await enrichOfficialSources(candidate, trusted);
 
     const selected = enriched.sort((a, b) => sourceScore(candidate, b) - sourceScore(candidate, a)).slice(0, MAX_SOURCES_PER_CAR);
-    const hasOfficialEurope = selected.some(source => isCurrentModelEvidence(candidate.brand, source, candidate.model));
+    const qualifyingOfferSources = selected.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model));
+    const hasOfficialSlovakOffer = hasCurrentSlovakEvidence(candidate, selected);
 
     console.info("CARMATCH AI: model evidence", {
       car: `${candidate.brand} ${candidate.model}`,
       queries: queries.length,
       acceptedSources: selected.length,
-      officialSlovakCurrentEvidence: hasOfficialEurope,
-      currentOfferSources: selected.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model)).length,
+      blockedByModelRule: isKnownReplacedModel(candidate),
+      officialSlovakCurrentEvidence: hasOfficialSlovakOffer,
+      currentOfferSources: qualifyingOfferSources.length,
       discontinuedSources: selected.filter(source => isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`)).length,
       officialLivePages: selected.filter(source => source.liveVerified).length
     });
@@ -2061,104 +2103,163 @@ async function buildCars(input, state) {
   const generalSourcesRaw = await searchSources(buildGeneralQuery(input), state, { deep: true });
   const generalSources = assignSourceIds(generalSourcesRaw, 1, 5);
   const rejected = [];
-  let candidates = null;
-  let perCarSources = null;
+  const rejectedKeys = new Set();
+  const verifiedByKey = new Map();
 
-  // Tri pokusy dávajú AI priestor nahradiť konkrétny model,
-  // pri ktorom sa nedá potvrdiť aktuálna európska ponuka.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const proposedResult = await generateAI(candidatePrompt(input, generalSources, rejected), {
+  const addRejected = (candidate, reason = "unverified") => {
+    const label = `${candidate.brand} ${candidate.model}`.trim();
+    const key = normalized(label);
+    if (!rejectedKeys.has(key)) {
+      rejectedKeys.add(key);
+      rejected.push(label);
+    }
+    console.info("CARMATCH AI: candidate rejected", { car: label, reason });
+  };
+
+  for (let attempt = 0; attempt < MAX_CANDIDATE_ATTEMPTS; attempt++) {
+    if (verifiedByKey.size >= 3) break;
+
+    const lockedCandidates = [...verifiedByKey.values()].map(item => item.candidate);
+    const proposedResult = await generateAI(candidatePrompt(input, generalSources, rejected, lockedCandidates), {
       maxOutputTokens: 1000,
       schema: CANDIDATE_SCHEMA,
-      schemaName: `carmatch_candidates_v46_${attempt + 1}`
+      schemaName: `carmatch_candidates_v50_${attempt + 1}`
     });
 
     if (!Array.isArray(proposedResult?.cars) || proposedResult.cars.length !== 3) {
       throw new HttpError("AI nedokázala vybrať presne tri kandidátske vozidlá.", 502, "INVALID_CANDIDATES");
     }
 
-    const proposed = proposedResult.cars.map((item, index) => {
+    const proposedNew = [];
+    const seenThisAttempt = new Set();
+    const invalidNames = [];
+
+    for (let index = 0; index < proposedResult.cars.length; index++) {
+      const item = proposedResult.cars[index];
       const brand = canonicalizeBrand(item?.brand);
       const model = canonicalizeCurrentModelName(brand, item?.model);
-      if (!brand || !model) throw new HttpError(`Pri kandidátovi č. ${index + 1} chýba značka alebo model.`, 502, "CANDIDATE_IDENTITY_INCOMPLETE");
-      return { brand, model };
+      if (!brand || !model) {
+        invalidNames.push({ index: index + 1, reason: "missing_identity" });
+        continue;
+      }
+
+      const candidate = { brand, model };
+      const key = normalized(`${brand} ${model}`);
+      const nonCanonical =
+        /\b\d+\s*[- ]?\s*(?:seat|seater|seats|miestne|miestny)\b/i.test(model) ||
+        /\b(?:7|seven|six|sixth|five|five-seat)\s*[- ]?\s*(?:seat|seater)\b/i.test(model);
+
+      if (nonCanonical) {
+        addRejected(candidate, "non_canonical_model_name");
+        invalidNames.push({ index: index + 1, car: `${brand} ${model}`, reason: "non_canonical_model_name" });
+        continue;
+      }
+      if (verifiedByKey.has(key)) continue;
+      if (rejectedKeys.has(key)) continue;
+      if (seenThisAttempt.has(key)) {
+        invalidNames.push({ index: index + 1, car: `${brand} ${model}`, reason: "duplicate_candidate" });
+        continue;
+      }
+      seenThisAttempt.add(key);
+
+      if (isKnownReplacedModel(candidate)) {
+        addRejected(candidate, "known_replaced_model");
+        continue;
+      }
+      proposedNew.push(candidate);
+    }
+
+    const needed = 3 - verifiedByKey.size;
+    // Research only the missing slots plus one backup, not every candidate
+    // returned by the model. This avoids repeating work for verified cars.
+    const toResearch = proposedNew.slice(0, Math.min(proposedNew.length, needed + 1));
+
+    console.info("CARMATCH AI: candidate replacement plan", {
+      attempt: attempt + 1,
+      verifiedBefore: verifiedByKey.size,
+      slotsNeeded: needed,
+      proposedNew: proposedNew.length,
+      researched: toResearch.map(item => `${item.brand} ${item.model}`),
+      rejectedNames: invalidNames
     });
 
-    const identities = new Set(proposed.map(car => normalized(`${car.brand} ${car.model}`)));
-    if (identities.size !== 3) throw new HttpError("AI vybrala duplicitné modely namiesto troch odlišných vozidiel.", 502, "DUPLICATE_CARS");
+    if (toResearch.length) {
+      const research = await collectModelSources(toResearch, generalSources.length + 1, state);
+      for (let index = 0; index < toResearch.length; index++) {
+        const candidate = toResearch[index];
+        const rows = research.perCar[index] || [];
+        const key = normalized(`${candidate.brand} ${candidate.model}`);
 
-    const nonCanonical = proposed.filter(car =>
-      /\b\d+\s*[- ]?\s*(?:seat|seater|seats|miestne|miestny)\b/i.test(car.model) ||
-      /\b(?:7|seven|six|sixth|five|five-seat)\s*[- ]?\s*(?:seat|seater)\b/i.test(car.model)
-    );
-    if (nonCanonical.length) {
-      for (const car of nonCanonical) {
-        const label = `${car.brand} ${car.model}`;
-        if (!rejected.includes(label)) rejected.push(label);
+        if (hasCurrentSlovakEvidence(candidate, rows)) {
+          if (!verifiedByKey.has(key) && verifiedByKey.size < 3) {
+            verifiedByKey.set(key, { candidate, sources: rows });
+            console.info("CARMATCH AI: candidate retained as verified", {
+              car: `${candidate.brand} ${candidate.model}`,
+              verifiedCount: verifiedByKey.size,
+              currentOfferSources: rows.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model)).length,
+              liveOfficialPages: rows.filter(source => source.liveVerified).length
+            });
+          }
+        } else {
+          addRejected(candidate, "no_current_slovak_offer_proof");
+        }
+
+        if (verifiedByKey.size >= 3) break;
       }
-      console.warn("CARMATCH AI: rejected non-canonical candidate names", {
-        attempt: attempt + 1,
-        rejected: nonCanonical.map(car => `${car.brand} ${car.model}`)
-      });
-      continue;
     }
 
-    const research = await collectModelSources(proposed, generalSources.length + 1, state);
-    const invalid = proposed.filter((candidate, index) => !hasCurrentSlovakEvidence(candidate, research.perCar[index]));
-
-    if (!invalid.length) {
-      candidates = proposed;
-      perCarSources = research.perCar;
-      break;
-    }
-
-    for (const item of invalid) {
-      const label = `${item.brand} ${item.model}`;
-      if (!rejected.includes(label)) rejected.push(label);
-    }
-
-    console.warn("CARMATCH AI: rejected candidate set without current Slovak proof", {
+    console.info("CARMATCH AI: candidate pool status", {
       attempt: attempt + 1,
-      rejected: invalid.map(item => `${item.brand} ${item.model}`),
-      proofByCandidate: proposed.map((item, index) => ({
-        car: `${item.brand} ${item.model}`,
-        verified: hasCurrentSlovakEvidence(item, research.perCar[index]),
-        officialSources: research.perCar[index].filter(source => isOfficialManufacturerSource(item.brand, source)).length,
-        slovakSources: research.perCar[index].filter(source => isSlovakManufacturerSource(item.brand, source)).length,
-        liveOfficialPages: research.perCar[index].filter(source => source.liveVerified).length,
-        unavailableEvidence: research.perCar[index].filter(source => source.liveUnavailable === true || isExplicitModelUnavailable(`${source.title} ${source.snippet}`)).length
-      }))
+      verifiedCount: verifiedByKey.size,
+      verifiedCars: [...verifiedByKey.values()].map(item => `${item.candidate.brand} ${item.candidate.model}`),
+      rejectedCount: rejected.length,
+      remainingSlots: Math.max(0, 3 - verifiedByKey.size)
     });
   }
 
-  if (!candidates || !perCarSources) {
+  const verifiedEntries = [...verifiedByKey.values()].slice(0, 3);
+  if (verifiedEntries.length !== 3) {
     throw new HttpError(
-      "Nepodarilo sa spoľahlivo potvrdiť aktuálnu ponuku na slovenskom trhu pri všetkých troch vybraných autách ani po troch výberoch. Aplikácia radšej nezobrazí zastarané alebo regionálne nesprávne modely.",
+      `Nepodarilo sa overiť tri rôzne vozidlá pre slovenský trh. Spoľahlivo overené sú ${verifiedEntries.length} z 3; aplikácia radšej nezobrazí neoverené modely.`,
       502,
       "CURRENT_EU_MODELS_NOT_VERIFIED",
-      { rejectedCandidates: rejected, searchProviderFailures: searchFailureSummary(state), disabledProviders: { ...state.disabled } }
+      {
+        attempts: MAX_CANDIDATE_ATTEMPTS,
+        verifiedCandidates: verifiedEntries.map(item => `${item.candidate.brand} ${item.candidate.model}`),
+        rejectedCandidates: rejected,
+        searchProviderFailures: searchFailureSummary(state),
+        disabledProviders: { ...state.disabled }
+      }
     );
   }
 
-  const finalResult = await generateAI(detailedPrompt(input, candidates, perCarSources), {
+  const candidates = verifiedEntries.map(item => item.candidate);
+  const rawPerCarSources = verifiedEntries.map(item => item.sources);
+  let nextSourceId = generalSources.length + 1;
+  const assignedModelSources = [];
+  const allSources = [...generalSources];
+  for (const rows of rawPerCarSources) {
+    const assigned = assignSourceIds(rows, nextSourceId, MAX_SOURCES_PER_CAR);
+    assignedModelSources.push(assigned);
+    allSources.push(...assigned);
+    nextSourceId += assigned.length;
+  }
+
+  console.info("CARMATCH AI: final verified candidate set", {
+    cars: candidates.map(item => `${item.brand} ${item.model}`),
+    count: candidates.length,
+    uniqueSourceIds: new Set(assignedModelSources.flat().map(source => source.id)).size
+  });
+
+  const finalResult = await generateAI(detailedPrompt(input, candidates, assignedModelSources), {
     maxOutputTokens: 1700,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v48"
+    schemaName: "carmatch_vehicle_results_v50"
   });
 
   const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
   if (rawSlots.some(item => !item || typeof item !== "object" || Array.isArray(item))) {
     throw new HttpError("AI nevrátila všetky tri pevne priradené dátové bloky vozidiel.", 502, "INVALID_CAR_RESULTS");
-  }
-
-  let nextSourceId = generalSources.length + 1;
-  const assignedModelSources = [];
-  const allSources = [...generalSources];
-  for (const rows of perCarSources) {
-    const assigned = assignSourceIds(rows, nextSourceId, MAX_SOURCES_PER_CAR);
-    assignedModelSources.push(assigned);
-    allSources.push(...assigned);
-    nextSourceId += assigned.length;
   }
 
   // AI môže citovať iba zdroje z presne priradeného bloku vozidla.
@@ -2250,7 +2351,7 @@ export default async function handler(req, res) {
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v48 backend error:", {
+    console.error("CARMATCH AI v50 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
