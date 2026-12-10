@@ -1,10 +1,15 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v47
+   CARMATCH AI — BACKEND v48
    Kompatibilita: frontend app.js v21
    Endpoint: POST /api/search
    package.json: { "type": "module" }
+
+   ZMENY v48:
+   - Aktuálny predaj na Slovensku sa potvrdzuje živou slovenskou stránkou presného modelu (aj pri URL so slugom modelu).
+   - Technické údaje sa validujú voči aktuálnym oficiálnym zdrojom; ceny iba voči slovenskému cenníku; miešanie motorov/výbav je zablokované.
+   - Fotografie musia zodpovedať modelovému roku alebo generácii.
 
    ZMENY v47:
    - Opravená chyba schémy: všetky textové polia finálneho vozidla
@@ -950,7 +955,7 @@ function canonicalizeCurrentModelName(brand, value) {
 
 const EUROPEAN_DOMAINS = {
   "mercedes benz": ["mercedes-benz.de", "mercedes-benz.sk", "mercedes-benz.at", "mercedes-benz.co.uk", "mercedes-benz.ie", "mercedes-benz.fr"],
-  volkswagen: ["volkswagen.de", "volkswagen.sk", "volkswagen.cz", "volkswagen.co.uk", "volkswagen.ie", "volkswagen.fr"],
+  volkswagen: ["vw.sk", "volkswagen.sk", "volkswagen.de", "volkswagen.cz", "volkswagen.co.uk", "volkswagen.ie", "volkswagen.fr"],
   bmw: ["bmw.de", "bmw.sk", "bmw.at", "bmw.co.uk", "bmw.ie", "bmw.fr"],
   audi: ["audi.de", "audi.sk", "audi.at", "audi.co.uk", "audi.ie", "audi.fr"],
   skoda: ["skoda-auto.cz", "skoda-auto.sk", "skoda-auto.de", "skoda-auto.co.uk", "skoda-auto.ie"],
@@ -1001,8 +1006,8 @@ const EUROPEAN_DOMAINS = {
 
 const OFFICIAL_ROOTS = {
   "mercedes benz": ["mercedes-benz"],
-  volkswagen: ["volkswagen"],
-  bmw: ["bmw"], audi: ["audi"], skoda: ["skoda"], toyota: ["toyota"], hyundai: ["hyundai"], kia: ["kia"],
+  volkswagen: ["volkswagen", "vw"],
+  bmw: ["bmw"], audi: ["audi"], skoda: ["skoda", "skoda-auto"], toyota: ["toyota"], hyundai: ["hyundai"], kia: ["kia"],
   porsche: ["porsche"], ford: ["ford"], renault: ["renault"], peugeot: ["peugeot"], citroen: ["citroen"],
   volvo: ["volvocars", "volvo"], tesla: ["tesla"], lexus: ["lexus"], mazda: ["mazda"], nissan: ["nissan"],
   honda: ["honda"], opel: ["opel"], fiat: ["fiat"], byd: ["byd"], cupra: ["cupraofficial", "cupra"],
@@ -1088,6 +1093,19 @@ function mentionsEuropeanMarket(value) {
   return /\b(?:europe|european market|european union|eu market|germany|deutschland|austria|osterreich|slovakia|slovensko|slovak republic|czechia|czech republic|cesko|france|frankreich|italy|italien|italia|spain|espana|netherlands|niederlande|belgium|belgien|poland|polska|ireland|united kingdom|great britain|uk market|sweden|switzerland|schweiz|norway|denmark|finland|portugal|romania|hungary|croatia|slovenia|bulgaria|greece)\b/i.test(normalized(value));
 }
 
+function isSlovakManufacturerSource(brand, source) {
+  if (!isOfficialManufacturerSource(brand, source)) return false;
+  let url;
+  try { url = new URL(source.url); } catch (_) { return false; }
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
+  const path = url.pathname.toLowerCase();
+  const slovakHost = /\.sk$/i.test(host);
+  const slovakPath = /(?:^|\/)(?:sk|sk-sk|sk_sk|slovakia|slovensko)(?:\/|$)/i.test(path);
+  const content = normalized(`${source.title || ""} ${source.snippet || ""}`);
+  const slovakContext = /\b(?:slovakia|slovak republic|slovensko|slovakia market|slovak market|na slovensku|slovensky trh|slovenske ceny|slovensky cennik|slovenska republika)\b/i.test(content);
+  return slovakHost || slovakPath || slovakContext;
+}
+
 function hasCurrentSalePhrase(value) {
   return /\b(?:currently available|currently on sale|still on sale|available to order|order now|order online|configure now|build your|in stock|available now|bestellbar|jetzt bestellbar|jetzt bestellen|konfigurieren|konfigurator|konfigurierbar|konfigurovat|nakonfigurovat|objednat|na objednavku|mozno objednat|v ponuke|skladom|disponible a la commande|disponible maintenant|en vente|configurer|configurateur|configurar|disponible para pedidos|en stock|ordinabile|configura|disponibile|disponibile all ordine|disponibile per l ordine|prenota|ordina ora|jetzt konfigurieren)\b/i.test(normalized(value));
 }
@@ -1122,10 +1140,19 @@ function vehicleMatchesSource(car, source) {
   return brandMatchesText(car.brand, haystack) && modelMatchesText(car.model, haystack);
 }
 
-function isProductPagePath(urlValue) {
+function isProductPagePath(urlValue, modelValue = "") {
   try {
-    const path = normalized(new URL(urlValue).pathname);
-    return /(?:^|\/)(?:models?|modelle|vehicles?|cars?|new cars|new vehicles|fahrzeuge|autos|modely|auta|voitures|coches|konfigurator|configurator|build and price)(?:\/|$)/.test(`/${path}/`);
+    const parsed = new URL(urlValue);
+    const path = normalized(parsed.pathname);
+    if (/(?:^|\/)(?:models?|modelle|vehicles?|cars?|new cars|new vehicles|fahrzeuge|autos|modely|auta|voitures|coches|konfigurator|configurator|build and price)(?:\/|$)/.test(`/${path}/`)) return true;
+
+    // Many official local websites use the model name directly as the URL
+    // path (for example /tayron/tayron or /audi-q7-suv). Accept those product
+    // routes, but never turn newsroom, article or archive pages into offers.
+    if (/(?:^|\/)(?:news|newsroom|press|media|blog|blogs|story|stories|article|articles|archive|heritage|motorsport|events)(?:\/|$)/i.test(parsed.pathname)) return false;
+    const segments = parsed.pathname.toLowerCase().split("/").filter(Boolean);
+    const modelTokens = normalized(modelValue).split(" ").filter(token => token.length >= 2);
+    return modelTokens.some(token => segments.some(segment => normalized(segment).includes(token)));
   } catch (_) {
     return false;
   }
@@ -1137,43 +1164,32 @@ function isMediaOrArchive(source) {
 }
 
 function isCurrentModelEvidence(brand, source, model) {
-  if (!source || !model || !isOfficialManufacturerSource(brand, source) || !isEuropeanManufacturerSource(brand, source)) return false;
-  if (isSpeculativeSource(source)) return false;
+  if (!source || !model) return false;
+  if (!isOfficialManufacturerSource(brand, source) || !isEuropeanManufacturerSource(brand, source)) return false;
+  if (!isSlovakManufacturerSource(brand, source)) return false;
+  if (isSpeculativeSource(source) || isMediaOrArchive(source)) return false;
 
   const title = cleanString(source.title, 350);
   const url = safeHttpsUrl(source.url);
-  const identityText = `${title} ${source.snippet || ""} ${url}`;
-  if (!modelMatchesText(model, identityText)) return false;
+  if (!url || !isProductPagePath(url, model)) return false;
+  if (!modelMatchesText(model, `${title} ${url}`)) return false;
 
   const content = `${title} ${source.snippet || ""}`;
   if (source.liveUnavailable === true || isExplicitModelUnavailable(content)) return false;
 
-  const salePhrase = hasCurrentSalePhrase(content) || source.liveSaleEvidence === true;
-  const offerPhrase = hasOfficialOfferPhrase(content);
-  const liveOfficialPage = source.liveVerified === true && source.liveSaleEvidence === true && source.liveUnavailable !== true && isProductPagePath(url) && modelMatchesText(model, `${title} ${url}`);
-
-  if (isMediaOrArchive(source) && !(salePhrase && mentionsEuropeanMarket(content))) return false;
-
-  // V44: aktuálna produktová stránka výrobcu v európskej lokalizácii
-  // je platný dôkaz aj vtedy, keď vyhľadávač odstrihol slová
-  // „available to order“ z krátkeho úryvku. Stránka sa však musí
-  // týkať presného modelu a nesmie obsahovať dôkaz ukončeného predaja.
-  return salePhrase || (offerPhrase && modelMatchesText(model, title)) || liveOfficialPage;
+  // Search snippet, historický cenník ani článok o uvedení modelu
+  // samostatne nepreukazujú, že je presný model stále objednateľný.
+  return source.liveVerified === true && source.liveSaleEvidence === true;
 }
 
-function hasCurrentEuropeanEvidence(candidate, sources) {
+function hasCurrentSlovakEvidence(candidate, sources) {
   const relevant = (sources || []).filter(source => vehicleMatchesSource(candidate, source));
-  const unavailable = relevant.some(source =>
-    isOfficialManufacturerSource(candidate.brand, source) &&
-    isEuropeanManufacturerSource(candidate.brand, source) &&
-    isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`)
-  );
   const current = relevant.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model));
-  if (!current.length) return false;
-
-  const explicitNewOffer = current.some(source => (hasCurrentSalePhrase(`${source.title || ""} ${source.snippet || ""}`) || source.liveSaleEvidence === true) && source.liveUnavailable !== true && !isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`));
-  if (unavailable && !explicitNewOffer) return false;
-  return true;
+  return current.some(source =>
+    source.liveVerified === true &&
+    source.liveSaleEvidence === true &&
+    source.liveUnavailable !== true
+  );
 }
 
 function sourceScore(candidate, source) {
@@ -1186,7 +1202,7 @@ function sourceScore(candidate, source) {
   if (isEuropeanManufacturerSource(candidate.brand, source)) score += 14;
   if (hasCurrentSalePhrase(body)) score += 22;
   if (isExplicitModelUnavailable(body)) score += 50;
-  if (isProductPagePath(source.url)) score += 7;
+  if (isProductPagePath(source.url, candidate.model)) score += 7;
   if (source.liveVerified) score += 30;
   if (/technical|specification|price list|configurator|model overview|dimensions|wltp|technical data/.test(title + " " + body)) score += 5;
   if (isSpeculativeSource(source)) score -= 50;
@@ -1200,9 +1216,12 @@ function modelResearchQueries(candidate) {
   const domains = EUROPEAN_DOMAINS[brandKey(brand)] || [];
   const siteTerms = domains.map(domain => `site:${domain.split("/")[0]}`).filter((item, index, list) => list.indexOf(item) === index);
   const sites = siteTerms.length ? `(${siteTerms.join(" OR ")}) ` : "";
-  const countryOfferQuery = siteTerms.length
-    ? `${sites}"${brand}" "${model}" (configure OR configurator OR bestellbar OR bestellen OR cennik OR cenník OR cena OR price list)`
-    : `"${brand}" "${model}" official European country website configure configurator order cennik price list`;
+  const slovakDomains = domains.filter(domain => /\.sk(?:$|\/)|\/(?:sk|sk_sk|sk-sk)(?:$|\/)/i.test(domain));
+  const slovakSiteTerms = slovakDomains.map(domain => `site:${domain}`).filter((item, index, list) => list.indexOf(item) === index);
+  const slovakSites = slovakSiteTerms.length ? `(${slovakSiteTerms.join(" OR ")}) ` : "";
+  const countryOfferQuery = slovakSiteTerms.length
+    ? `${slovakSites}"${brand}" "${model}" (configure OR configurator OR bestellen OR cennik OR cenník OR cena OR price list)`
+    : `"${brand}" "${model}" official Slovak Slovakia slovensky konfigurator cennik cena`;
 
   return [
     {
@@ -1228,7 +1247,7 @@ function modelResearchQueries(candidate) {
     {
       type: "market-price-and-status",
       deep: false,
-      query: `${sites}"${brand}" "${model}" official price EUR Europe ${year} ${year + 1} discontinued no longer available to order replaced`
+      query: `${slovakSites || sites}"${brand}" "${model}" official Slovak price EUR cenník ${year} ${year + 1} discontinued no longer available to order replaced`
     }
   ];
 }
@@ -1315,20 +1334,24 @@ async function verifyOfficialPage(candidate, source) {
     const pageText = stripHtml(html, 100000);
     const merged = cleanString(`${title}. ${pageText}`, MAX_SOURCE_SNIPPET);
 
-    // Identita musí byť v názve/H1 alebo priamo v URL produktu.
-    // Nestačí, že sa model náhodne spomína v navigácii alebo pätičke stránky.
-    const modelInHeading = modelMatchesText(candidate.model, `${heading} ${pageTitle} ${source.title || ""}`);
-    const modelInProductUrl = modelMatchesText(candidate.model, url);
-    const verifiedProductPath = isProductPagePath(url);
-    const liveVerified = verifiedProductPath && (modelInHeading || modelInProductUrl);
+    // Aktuálnu ponuku potvrdí iba živá produktová stránka, ktorej
+    // vlastný nadpis alebo titulok zodpovedá presnému modelu.
+    // Slug URL ani text výsledku vyhľadávania nestačia (GLB nie je GLB 35).
+    const modelInHeading = modelMatchesText(candidate.model, `${heading} ${pageTitle}`);
+    const verifiedProductPath = isProductPagePath(url, candidate.model);
+    const liveVerified = verifiedProductPath && modelInHeading;
     const normalizedPage = normalized(pageText);
     const modelNorm = normalized(candidate.model);
     const modelIndex = modelNorm ? normalizedPage.indexOf(modelNorm) : -1;
     const modelContext = modelIndex >= 0
       ? pageText.slice(Math.max(0, modelIndex - 240), Math.min(pageText.length, modelIndex + modelNorm.length + 520))
-      : `${heading} ${pageTitle} ${source.title || ""}`;
+      : `${heading} ${pageTitle}`;
     const liveUnavailable = isExplicitModelUnavailable(modelContext);
-    const liveSaleEvidence = hasCurrentSalePhrase(modelContext) || (liveVerified && (hasCurrentSalePhrase(pageText) || hasOfficialOfferPhrase(pageText)));
+    const liveSaleEvidence = liveVerified && !liveUnavailable && (
+      hasCurrentSalePhrase(modelContext) ||
+      hasCurrentSalePhrase(pageText.slice(0, 60000)) ||
+      hasOfficialOfferPhrase(pageText.slice(0, 60000))
+    );
 
     return {
       title: cleanString(`${title}${pageTitle && pageTitle !== title ? ` | ${pageTitle}` : ""}`, 350),
@@ -1350,13 +1373,13 @@ async function verifyOfficialPage(candidate, source) {
 
 async function enrichOfficialSources(candidate, sources) {
   const candidates = sources
-    .filter(source => isOfficialManufacturerSource(candidate.brand, source) && isEuropeanManufacturerSource(candidate.brand, source))
+    .filter(source => isOfficialManufacturerSource(candidate.brand, source) && isEuropeanManufacturerSource(candidate.brand, source) && isSlovakManufacturerSource(candidate.brand, source))
     .filter(source => vehicleMatchesSource(candidate, source) || modelMatchesText(candidate.model, source.url))
     .sort((a, b) => {
       const liveCheckPriority = source => {
         const body = `${source.title || ""} ${source.snippet || ""}`;
         let score = sourceScore(candidate, source);
-        if (isProductPagePath(source.url)) score += 35;
+        if (isProductPagePath(source.url, candidate.model)) score += 35;
         if (hasCurrentSalePhrase(body) || hasOfficialOfferPhrase(body)) score += 25;
         if (isExplicitModelUnavailable(body) || source.liveUnavailable === true) score -= 90;
         if (isMediaOrArchive(source)) score -= 25;
@@ -1421,7 +1444,7 @@ async function collectModelSources(candidates, firstId, searchState) {
       car: `${candidate.brand} ${candidate.model}`,
       queries: queries.length,
       acceptedSources: selected.length,
-      officialEuropeanCurrentEvidence: hasOfficialEurope,
+      officialSlovakCurrentEvidence: hasOfficialEurope,
       currentOfferSources: selected.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model)).length,
       discontinuedSources: selected.filter(source => isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`)).length,
       officialLivePages: selected.filter(source => source.liveVerified).length
@@ -1455,7 +1478,7 @@ function detailedPrompt(input, candidates, sourceGroups) {
   }).join("\n\n==============================\n\n");
 
   const fields = Object.keys(FINAL_CAR_SCHEMA.properties).join(", ");
-  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z európskeho zdroja a pre konkrétnu verziu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len relevantné ID zdrojov daného auta. Neznáme bežné textové údaje označ Neoverené. Ak je textové pole URL (priceSource, configurator, officialUrl) a zdroj nie je potvrdený, vráť null. Neznáme čísla a generáciu/rok vráť ako null. Údržbu neodhaduj. Pros/cons daj iba ak sú doložené, inak vráť prázdne polia. Bez textu mimo JSON.`;
+  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z oficiálneho slovenského zdroja pre slovenský trh a pre konkrétnu verziu; nikdy nepoužívaj cenu z Nemecka, Česka alebo inej krajiny ako slovenskú cenu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len relevantné ID zdrojov daného auta. Neznáme bežné textové údaje označ Neoverené. Ak je textové pole URL (priceSource, configurator, officialUrl) a zdroj nie je potvrdený, vráť null. Neznáme čísla a generáciu/rok vráť ako null. Údržbu neodhaduj. Pros/cons daj iba ak sú doložené, inak vráť prázdne polia. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- FACT VALIDATION ---------------------------- */
@@ -1624,7 +1647,7 @@ function inferGeneration(car, sources) {
 function verifyOfficialUrl(value, sourceIds, sources, brand) {
   const url = safeHttpsUrl(value);
   if (!url) return "";
-  return sources.some(source => sourceIds.includes(source.id) && safeHttpsUrl(source.url) === url && isEuropeanManufacturerSource(brand, source)) ? url : "";
+  return sources.some(source => sourceIds.includes(source.id) && safeHttpsUrl(source.url) === url && isSlovakManufacturerSource(brand, source)) ? url : "";
 }
 
 function verifyConfiguratorUrl(value, sourceIds, sources, brand) {
@@ -1638,7 +1661,7 @@ function verifyConfiguratorUrl(value, sourceIds, sources, brand) {
 function verifyPriceSource(value, price, sourceIds, sources, brand) {
   const url = safeHttpsUrl(value);
   if (!url || !price || price === "Cena neoverená") return "";
-  return sources.some(source => sourceIds.includes(source.id) && safeHttpsUrl(source.url) === url && isEuropeanManufacturerSource(brand, source) && verifyPrice(price, `${source.title} ${source.snippet}`)) ? url : "";
+  return sources.some(source => sourceIds.includes(source.id) && safeHttpsUrl(source.url) === url && isSlovakManufacturerSource(brand, source) && verifyPrice(price, `${source.title} ${source.snippet}`)) ? url : "";
 }
 
 function drivetrainMatches(actual, requested) {
@@ -1661,6 +1684,23 @@ function parsePowerKw(value) {
   return match ? Number(match[1].replace(",", ".")) : null;
 }
 
+function isCurrentOfficialFactSource(brand, source, model) {
+  if (!source || !isOfficialManufacturerSource(brand, source) || !isEuropeanManufacturerSource(brand, source)) return false;
+  if (isLowTrustSource(source) || isSpeculativeSource(source)) return false;
+
+  const raw = [source.title || "", source.snippet || "", source.url || ""].join(" ");
+  if (!modelMatchesText(model, raw) || isExplicitModelUnavailable(raw)) return false;
+  if (isCurrentModelEvidence(brand, source, model)) return true;
+
+  // Archívne technické listy a cenníky nepoužívame. Jednotlivé fakty
+  // možno prevziať len z oficiálneho dokumentu označeného aktuálnym rokom.
+  const year = String(new Date().getUTCFullYear());
+  const nextYear = String(Number(year) + 1);
+  const currentDated = new RegExp("\\b(?:" + year + "|" + nextYear + ")\\b").test(raw);
+  const containsVehicleData = /(?:€|\bEUR\b|\bkW\b|\bPS\b|\bWLTP\b|\bseats?\b|\blit(?:re|er)s?\b|\bmm\b)/i.test(raw);
+  return currentDated && containsVehicleData;
+}
+
 function normalizeCar(rawValue, candidate, sources) {
   const raw = rawValue && typeof rawValue === "object" && !Array.isArray(rawValue) ? rawValue : {};
   const identity = {
@@ -1669,7 +1709,7 @@ function normalizeCar(rawValue, candidate, sources) {
     name: `${candidate.brand} ${candidate.model}`.trim()
   };
   const carSources = relevantSourcesForCar(identity, sources).filter(source => isTrustedVehicleSource(identity.brand, source));
-  const evidenceSources = carSources.filter(source => !isSpeculativeSource(source) && !isLowTrustSource(source));
+  const evidenceSources = carSources.filter(source => isCurrentOfficialFactSource(identity.brand, source, identity.model));
   const evidence = evidenceSources.map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
   const currentEvidence = evidenceSources.filter(source => isCurrentModelEvidence(identity.brand, source, identity.model));
   const currentText = currentEvidence.map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
@@ -1687,10 +1727,12 @@ function normalizeCar(rawValue, candidate, sources) {
   const rawTrim = cleanString(raw.trim, 120);
   const variantAnchors = [rawEngine, rawTrim].filter(value => value && normalized(value) !== "neoverene");
   const variantSources = evidenceSources.filter(source => {
-    const text = `${source.title}\n${source.snippet}\n${source.url}`;
-    return !variantAnchors.length || variantAnchors.some(anchor => verifyText(anchor, text, true));
+    const sourceText = `${source.title}\n${source.snippet}\n${source.url}`;
+    return !variantAnchors.length || variantAnchors.every(anchor => verifyText(anchor, sourceText, true));
   });
-  const variantEvidence = (variantSources.length ? variantSources : evidenceSources)
+  // Pri konkrétnom motore alebo výbave sa nevraciame ku všeobecným
+  // zdrojom inej verzie modelu.
+  const variantEvidence = (variantAnchors.length ? variantSources : evidenceSources)
     .map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
 
   const rawPower = cleanString(raw.power, 90);
@@ -1698,7 +1740,9 @@ function normalizeCar(rawValue, candidate, sources) {
 
   const rawPrice = cleanString(raw.price, 120);
   const officialPriceEvidence = evidenceSources
-    .filter(source => isEuropeanManufacturerSource(identity.brand, source) && (!variantAnchors.length || variantAnchors.some(anchor => verifyText(anchor, `${source.title} ${source.snippet}`, true))))
+    .filter(source => isOfficialManufacturerSource(identity.brand, source) &&
+      isEuropeanManufacturerSource(identity.brand, source) && isSlovakManufacturerSource(identity.brand, source) &&
+      (!variantAnchors.length || variantAnchors.every(anchor => verifyText(anchor, `${source.title} ${source.snippet}`, true))))
     .map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
   const price = verifyPrice(rawPrice, officialPriceEvidence) ? rawPrice : "Cena neoverená";
 
@@ -1720,16 +1764,20 @@ function normalizeCar(rawValue, candidate, sources) {
     const candidateText = cleanString(value, 150);
     return candidateText && verifyText(candidateText, fieldEvidence, true) ? candidateText : fallback;
   };
-  const sourceIds = carSources.map(source => source.id);
+  const sourceIds = evidenceSources.map(source => source.id);
   const priceSource = price !== "Cena neoverená" ? verifyPriceSource(raw.priceSource, price, sourceIds, carSources, identity.brand) : "";
   const finalPrice = priceSource ? price : "Cena neoverená";
   const configurator = verifyConfiguratorUrl(raw.configurator, sourceIds, carSources, identity.brand);
   const officialUrl = verifyOfficialUrl(raw.officialUrl, sourceIds, carSources, identity.brand);
   const supportedList = value => Array.isArray(value) ? value.slice(0, 4).map(item => cleanString(item, 150)).filter(item => item && verifyText(item, evidence, true)) : [];
+  const rawReason = cleanString(raw.reason, 650);
+  const reason = rawReason && verifyText(rawReason, evidence, true)
+    ? rawReason
+    : "Aktuálna ponuka modelu na Slovensku bola potvrdená na stránke výrobcu. Technické parametre uvádzame iba vtedy, keď ich vieme doložiť.";
 
-  const currentModelVerified = hasCurrentEuropeanEvidence(identity, carSources);
+  const currentModelVerified = hasCurrentSlovakEvidence(identity, carSources);
   if (!currentModelVerified) {
-    throw new HttpError(`${identity.name}: aktuálnu európsku ponuku sa nepodarilo potvrdiť.`, 502, "CURRENT_EU_MODELS_NOT_VERIFIED");
+    throw new HttpError(`${identity.name}: aktuálnu ponuku na slovenskom trhu sa nepodarilo potvrdiť.`, 502, "CURRENT_EU_MODELS_NOT_VERIFIED");
   }
 
   return {
@@ -1756,7 +1804,7 @@ function normalizeCar(rawValue, candidate, sources) {
     fuel: textField(raw.fuel, variantEvidence),
     transmission: textField(raw.transmission, variantEvidence),
     lengthMm,
-    reason: cleanString(raw.reason, 650),
+    reason,
     pros: supportedList(raw.pros),
     cons: supportedList(raw.cons),
     maintenance: "Neoverené",
@@ -1814,6 +1862,18 @@ function generationPhotoMatch(value, car) {
   const hay = normalized(value);
   const codes = generation.match(/\b[A-Z]{1,3}\d{2,4}\b/gi) || [];
   if (codes.length) return codes.every(code => hay.includes(normalized(code)));
+
+  const ordinal = generation.match(/\b([1-9])\s*\.\s*generacia\b/i);
+  if (ordinal) {
+    const aliases = {
+      1: /\b(?:first|1st|i)\s*[- ]?generation\b/,
+      2: /\b(?:second|2nd|ii)\s*[- ]?generation\b/,
+      3: /\b(?:third|3rd|iii)\s*[- ]?generation\b/,
+      4: /\b(?:fourth|4th|iv)\s*[- ]?generation\b/,
+      5: /\b(?:fifth|5th|v)\s*[- ]?generation\b/
+    };
+    return Boolean(aliases[Number(ordinal[1])]?.test(hay));
+  }
   const gen = normalized(generation);
   return gen.length >= 6 && hay.includes(gen);
 }
@@ -1831,7 +1891,9 @@ function photoMetadataMatches(item, car) {
   if (car.generation && !generationMatch && !yearMatch) return false;
   if (Number.isInteger(car.modelYear) && !yearMatch && !generationMatch) return false;
   if (Number.isInteger(car.modelYear) && years.some(year => year !== car.modelYear) && !generationMatch) return false;
-  if (!yearMatch && !generationMatch && car.marketStatus !== "verified") return false;
+  // Bez potvrdeného roku alebo generácie nezobrazujeme náhodnú
+  // fotografiu staršieho modelu.
+  if (!yearMatch && !generationMatch) return false;
   return true;
 }
 
@@ -2007,7 +2069,7 @@ async function buildCars(input, state) {
     }
 
     const research = await collectModelSources(proposed, generalSources.length + 1, state);
-    const invalid = proposed.filter((candidate, index) => !hasCurrentEuropeanEvidence(candidate, research.perCar[index]));
+    const invalid = proposed.filter((candidate, index) => !hasCurrentSlovakEvidence(candidate, research.perCar[index]));
 
     if (!invalid.length) {
       candidates = proposed;
@@ -2020,14 +2082,14 @@ async function buildCars(input, state) {
       if (!rejected.includes(label)) rejected.push(label);
     }
 
-    console.warn("CARMATCH AI: rejected candidate set without current European proof", {
+    console.warn("CARMATCH AI: rejected candidate set without current Slovak proof", {
       attempt: attempt + 1,
       rejected: invalid.map(item => `${item.brand} ${item.model}`),
       proofByCandidate: proposed.map((item, index) => ({
         car: `${item.brand} ${item.model}`,
-        verified: hasCurrentEuropeanEvidence(item, research.perCar[index]),
+        verified: hasCurrentSlovakEvidence(item, research.perCar[index]),
         officialSources: research.perCar[index].filter(source => isOfficialManufacturerSource(item.brand, source)).length,
-        europeanSources: research.perCar[index].filter(source => isEuropeanManufacturerSource(item.brand, source)).length,
+        slovakSources: research.perCar[index].filter(source => isSlovakManufacturerSource(item.brand, source)).length,
         liveOfficialPages: research.perCar[index].filter(source => source.liveVerified).length,
         unavailableEvidence: research.perCar[index].filter(source => source.liveUnavailable === true || isExplicitModelUnavailable(`${source.title} ${source.snippet}`)).length
       }))
@@ -2036,7 +2098,7 @@ async function buildCars(input, state) {
 
   if (!candidates || !perCarSources) {
     throw new HttpError(
-      "Nepodarilo sa spoľahlivo potvrdiť aktuálnu európsku ponuku všetkých troch vybraných áut ani po troch výberoch. Aplikácia radšej nezobrazí zastarané alebo regionálne nesprávne modely.",
+      "Nepodarilo sa spoľahlivo potvrdiť aktuálnu ponuku na slovenskom trhu pri všetkých troch vybraných autách ani po troch výberoch. Aplikácia radšej nezobrazí zastarané alebo regionálne nesprávne modely.",
       502,
       "CURRENT_EU_MODELS_NOT_VERIFIED",
       { rejectedCandidates: rejected, searchProviderFailures: searchFailureSummary(state), disabledProviders: { ...state.disabled } }
@@ -2046,7 +2108,7 @@ async function buildCars(input, state) {
   const finalResult = await generateAI(detailedPrompt(input, candidates, perCarSources), {
     maxOutputTokens: 1700,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v47"
+    schemaName: "carmatch_vehicle_results_v48"
   });
 
   const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
@@ -2153,7 +2215,7 @@ export default async function handler(req, res) {
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v46 backend error:", {
+    console.error("CARMATCH AI v48 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
