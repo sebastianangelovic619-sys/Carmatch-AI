@@ -1,10 +1,20 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v46
+   CARMATCH AI — BACKEND v47
    Kompatibilita: frontend app.js v21
    Endpoint: POST /api/search
    package.json: { "type": "module" }
+
+   ZMENY v47:
+   - Opravená chyba schémy: všetky textové polia finálneho vozidla
+     povoľujú null, ktorý GPT-OSS vrátil pri neoverenom priceSource.
+   - Znížený výstupný tokenový rozpočet a skrátené dôkazy v záverečnom
+     prompte, aby sa znížilo riziko Groq TPM limitu.
+   - Pri HTTP 429 sa už neopakuje zbytočný plain JSON request;
+     pokračuje sa ďalším Groq modelom.
+   - Odstránený známy nedostupný bezplatný Baidu slug z predvoleného
+     OpenRouter fallbacku a skrátený jeho timeout.
 
    ZMENY v46:
    - Pridaný tretí Groq fallback qwen/qwen3.8-27b, ktorý aktuálne
@@ -53,13 +63,13 @@ const MAX_SOURCES_PER_CAR = 6;
 const MAX_TOTAL_SOURCES = 24;
 const MAX_SOURCE_SNIPPET = 1600;
 const MAX_PHOTOS_PER_CAR = 8;
-const MAX_AI_OUTPUT_TOKENS = 3600;
+const MAX_AI_OUTPUT_TOKENS = 2400;
 const AUTH_TIMEOUT_MS = 8000;
 const RPC_TIMEOUT_MS = 8000;
 const SEARCH_TIMEOUT_MS = 11000;
 const IMAGE_TIMEOUT_MS = 10000;
 const AI_TIMEOUT_MS = 18000;
-const OPENROUTER_TIMEOUT_MS = 9000;
+const OPENROUTER_TIMEOUT_MS = 6500;
 const OFFICIAL_PAGE_TIMEOUT_MS = 7000;
 const MAX_OFFICIAL_PAGE_BYTES = 1_300_000;
 
@@ -583,26 +593,26 @@ const FINAL_CAR_SCHEMA = {
   properties: {
     generation: { anyOf: [{ type: "string" }, { type: "null" }] },
     modelYear: { anyOf: [{ type: "integer" }, { type: "null" }] },
-    trim: { type: "string" },
-    body: { type: "string" },
-    price: { type: "string" },
-    priceSource: { type: "string" },
-    power: { type: "string" },
-    engine: { type: "string" },
-    consumptionWltp: { type: "string" },
+    trim: { anyOf: [{ type: "string" }, { type: "null" }] },
+    body: { anyOf: [{ type: "string" }, { type: "null" }] },
+    price: { anyOf: [{ type: "string" }, { type: "null" }] },
+    priceSource: { anyOf: [{ type: "string" }, { type: "null" }] },
+    power: { anyOf: [{ type: "string" }, { type: "null" }] },
+    engine: { anyOf: [{ type: "string" }, { type: "null" }] },
+    consumptionWltp: { anyOf: [{ type: "string" }, { type: "null" }] },
     seats: { anyOf: [{ type: "integer" }, { type: "null" }] },
     trunkLiters: { anyOf: [{ type: "number" }, { type: "null" }] },
-    drivetrain: { type: "string" },
-    fuel: { type: "string" },
-    transmission: { type: "string" },
+    drivetrain: { anyOf: [{ type: "string" }, { type: "null" }] },
+    fuel: { anyOf: [{ type: "string" }, { type: "null" }] },
+    transmission: { anyOf: [{ type: "string" }, { type: "null" }] },
     lengthMm: { anyOf: [{ type: "integer" }, { type: "null" }] },
-    reason: { type: "string" },
-    pros: { type: "array", items: { type: "string" } },
-    cons: { type: "array", items: { type: "string" } },
-    maintenance: { type: "string" },
-    configurator: { type: "string" },
-    officialUrl: { type: "string" },
-    sourceIds: { type: "array", items: { type: "string" } }
+    reason: { anyOf: [{ type: "string" }, { type: "null" }] },
+    pros: { type: "array", items: { anyOf: [{ type: "string" }, { type: "null" }] } },
+    cons: { type: "array", items: { anyOf: [{ type: "string" }, { type: "null" }] } },
+    maintenance: { anyOf: [{ type: "string" }, { type: "null" }] },
+    configurator: { anyOf: [{ type: "string" }, { type: "null" }] },
+    officialUrl: { anyOf: [{ type: "string" }, { type: "null" }] },
+    sourceIds: { type: "array", items: { anyOf: [{ type: "string" }, { type: "null" }] } }
   },
   required: [
     "generation", "modelYear", "trim", "body", "price", "priceSource", "power", "engine",
@@ -809,9 +819,15 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
     try {
       return await request({ type: "json_object" }, "json_object");
     } catch (jsonObjectError) {
-      // Some model/provider combinations reject constrained JSON generation
-      // even in JSON Object mode. Make one final ordinary chat request;
-      // extractJson() still requires a parseable JSON object.
+      // A rate limit is not a formatting problem. Do not spend another
+      // request on plain mode; let generateAI move to the next model.
+      if (isRateLimitError(jsonObjectError)) {
+        jsonObjectError.previousJsonErrors = [cleanString(schemaError?.message, 240)];
+        throw jsonObjectError;
+      }
+
+      // Some providers reject JSON Object mode. One final plain request is
+      // allowed only for non-rate-limit format errors.
       console.warn("CARMATCH AI: JSON Object mode failed; retrying without response_format", {
         provider,
         model,
@@ -835,9 +851,9 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 }
 
 async function generateAI(prompt, options = {}) {
-  const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 2200));
+  const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v46";
+  const schemaName = options.schemaName || "carmatch_response_v47";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -866,13 +882,13 @@ async function generateAI(prompt, options = {}) {
           previousJsonErrors: error?.previousJsonErrors || undefined,
           message: cleanString(error?.message, 300)
         });
-        if (isRateLimitError(error) || [401, 403].includes(Number(error?.statusCode))) break;
+        if ([401, 403].includes(Number(error?.statusCode))) break;
       }
     }
   }
 
   if (OPENROUTER_API_KEY) {
-    const models = (process.env.OPENROUTER_MODELS || "openrouter/free,nvidia/nemotron-3.5-super-vl:free,baidu/ernie-5.5-flash-preview:free")
+    const models = (process.env.OPENROUTER_MODELS || "openrouter/free,nvidia/nemotron-3.5-super-vl:free")
       .split(",").map(item => item.trim()).filter(Boolean).slice(0, 3);
     for (const model of models) {
       try {
@@ -1434,12 +1450,12 @@ function detailedPrompt(input, candidates, sourceGroups) {
     const sources = sourceGroups[index] || [];
     return `${labels[index]} — PEVNE PRIRADENÉ AUTO: ${candidate.brand} ${candidate.model}\n` +
       (sources.length
-        ? sources.map(source => `${source.id} | ${source.title}\n${cleanString(source.snippet, 1250)}\nURL: ${source.url}`).join("\n\n")
+        ? sources.map(source => `${source.id} | ${source.title}\n${cleanString(source.snippet, 600)}\nURL: ${source.url}`).join("\n\n")
         : "Bez použiteľných zdrojov.");
   }).join("\n\n==============================\n\n");
 
   const fields = Object.keys(FINAL_CAR_SCHEMA.properties).join(", ");
-  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z európskeho zdroja a pre konkrétnu verziu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len relevantné ID zdrojov daného auta. Neznáme textové údaje označ Neoverené, neznáme čísla a generáciu/rok null. Údržbu neodhaduj. Pros/cons daj iba ak sú doložené, inak prázdne polia. Bez textu mimo JSON.`;
+  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z európskeho zdroja a pre konkrétnu verziu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len relevantné ID zdrojov daného auta. Neznáme bežné textové údaje označ Neoverené. Ak je textové pole URL (priceSource, configurator, officialUrl) a zdroj nie je potvrdený, vráť null. Neznáme čísla a generáciu/rok vráť ako null. Údržbu neodhaduj. Pros/cons daj iba ak sú doložené, inak vráť prázdne polia. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- FACT VALIDATION ---------------------------- */
@@ -2028,9 +2044,9 @@ async function buildCars(input, state) {
   }
 
   const finalResult = await generateAI(detailedPrompt(input, candidates, perCarSources), {
-    maxOutputTokens: 3000,
+    maxOutputTokens: 1700,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v46"
+    schemaName: "carmatch_vehicle_results_v47"
   });
 
   const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
