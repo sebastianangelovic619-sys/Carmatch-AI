@@ -1,10 +1,18 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v48
+   CARMATCH AI — BACKEND v49
    Kompatibilita: frontend app.js v21
    Endpoint: POST /api/search
    package.json: { "type": "module" }
+
+   ZMENY v49:
+   - Predĺžený timeout živého overovania oficiálnych stránok na 12 sekúnd.
+   - Paralelné overovanie troch oficiálnych stránok namiesto dvoch.
+   - Uvoľnenie timeoutov a zrušenie nečítaných HTTP body pri odmietnutí
+     redirectu, chybovej odpovedi alebo nevhodnom obsahu.
+   - Volkswagen Tiguan Allspace je explicitne odmietnutý ako nahradený
+     model; stará stránka nesmie potvrdiť jeho aktuálny predaj.
 
    ZMENY v48:
    - Aktuálny predaj na Slovensku sa potvrdzuje živou slovenskou stránkou presného modelu (aj pri URL so slugom modelu).
@@ -75,7 +83,8 @@ const SEARCH_TIMEOUT_MS = 11000;
 const IMAGE_TIMEOUT_MS = 10000;
 const AI_TIMEOUT_MS = 18000;
 const OPENROUTER_TIMEOUT_MS = 6500;
-const OFFICIAL_PAGE_TIMEOUT_MS = 7000;
+const OFFICIAL_PAGE_TIMEOUT_MS = 12000;
+const OFFICIAL_PAGE_CHECK_CONCURRENCY = 3;
 const MAX_OFFICIAL_PAGE_BYTES = 1_300_000;
 
 const SUPABASE_URL = String(process.env.SUPABASE_URL || "").replace(/\/+$/, "");
@@ -210,6 +219,10 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
   try {
     const response = await fetch(url, { ...options, signal: controller.signal });
     const originalText = response.text.bind(response);
+    Object.defineProperty(response, "cancelTimeout", {
+      configurable: true,
+      value: () => clearTimeout(timer)
+    });
     Object.defineProperty(response, "text", {
       configurable: true,
       value: async () => {
@@ -858,7 +871,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v47";
+  const schemaName = options.schemaName || "carmatch_response_v49";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -1182,7 +1195,13 @@ function isCurrentModelEvidence(brand, source, model) {
   return source.liveVerified === true && source.liveSaleEvidence === true;
 }
 
+function isKnownReplacedModel(candidate) {
+  return brandKey(candidate?.brand) === "volkswagen" &&
+    normalized(candidate?.model) === "tiguan allspace";
+}
+
 function hasCurrentSlovakEvidence(candidate, sources) {
+  if (isKnownReplacedModel(candidate)) return false;
   const relevant = (sources || []).filter(source => vehicleMatchesSource(candidate, source));
   const current = relevant.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model));
   return current.some(source =>
@@ -1289,6 +1308,12 @@ function sameHostRedirect(location, baseUrl, brand) {
   }
 }
 
+async function discardOfficialResponse(response) {
+  if (!response) return;
+  try { response.cancelTimeout?.(); } catch (_) {}
+  try { await response.body?.cancel(); } catch (_) {}
+}
+
 async function verifyOfficialPage(candidate, source) {
   const url = safeHttpsUrl(source?.url);
   if (!url || !isOfficialManufacturerSource(candidate.brand, source) || !isEuropeanManufacturerSource(candidate.brand, source)) return null;
@@ -1306,6 +1331,7 @@ async function verifyOfficialPage(candidate, source) {
 
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const redirect = sameHostRedirect(response.headers.get("location"), url, candidate.brand);
+      await discardOfficialResponse(response);
       if (!redirect) return null;
       response = await fetchWithTimeout(redirect, {
         method: "GET",
@@ -1317,11 +1343,20 @@ async function verifyOfficialPage(candidate, source) {
       }, OFFICIAL_PAGE_TIMEOUT_MS);
     }
 
-    if (!response.ok) return null;
+    if (!response.ok) {
+      await discardOfficialResponse(response);
+      return null;
+    }
     const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-    if (contentType && !/(text\/html|application\/xhtml\+xml)/.test(contentType)) return null;
+    if (contentType && !/(text\/html|application\/xhtml\+xml)/.test(contentType)) {
+      await discardOfficialResponse(response);
+      return null;
+    }
     const declaredLength = Number(response.headers.get("content-length"));
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_OFFICIAL_PAGE_BYTES) return null;
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_OFFICIAL_PAGE_BYTES) {
+      await discardOfficialResponse(response);
+      return null;
+    }
 
     const html = await response.text();
     if (html.length > MAX_OFFICIAL_PAGE_BYTES) return null;
@@ -1389,7 +1424,7 @@ async function enrichOfficialSources(candidate, sources) {
     })
     .slice(0, 5);
 
-  const checked = await mapWithConcurrency(candidates, 2, source => verifyOfficialPage(candidate, source));
+  const checked = await mapWithConcurrency(candidates, OFFICIAL_PAGE_CHECK_CONCURRENCY, source => verifyOfficialPage(candidate, source));
   const merged = [...sources];
   const seen = new Set(sources.map(source => source.url));
   for (const source of checked) {
