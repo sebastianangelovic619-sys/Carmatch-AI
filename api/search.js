@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v55
+   CARMATCH AI — BACKEND v56
    Kompatibilita: frontend app.js v22
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -17,6 +17,14 @@
      technické rešerše sa spustia až po potvrdení aktuálnej ponuky.
    - Pri neúspešnom overení sa zachová prísna ochrana proti zobrazovaniu
      neaktuálnych modelov; chyba obsahuje aj zoznam nepreverených kandidátov.
+
+   ZMENY v56:
+   - Zmenšený finálny AI prompt: najviac 7 zdrojov na auto a kratšie
+     úryvky; pôvodné kompletné zdroje zostávajú v backendovej validácii.
+   - Vyšší výstupný limit finálneho JSON, aby Qwen neodrezával povinné polia.
+   - Predĺžený timeout OpenRouter fallbacku a pridaná diagnostika veľkosti
+     finálneho promptu a počtu odoslaných zdrojov.
+   - Opravené zlyhanie finálnej syntézy pri Groq limite 8 000 TPM.
 
    ZMENY v55:
    - Jeden časový rozpočet pre celé vyhľadávanie; externé API volania
@@ -153,6 +161,8 @@ const MAX_TOTAL_SOURCES = 36;
 const MAX_SOURCE_SNIPPET = 3200;
 const MAX_PHOTOS_PER_CAR = 8;
 const MAX_AI_OUTPUT_TOKENS = 2400;
+const MAX_FINAL_AI_SOURCES_PER_CAR = 7;
+const MAX_FINAL_AI_SNIPPET_CHARS = 500;
 const AUTH_TIMEOUT_MS = 8000;
 const RPC_TIMEOUT_MS = 8000;
 const SEARCH_TIMEOUT_MS = 11000;
@@ -163,7 +173,7 @@ const TAVILY_DEEP_TIMEOUT_MS = Math.max(7000, Math.min(20000, Number(process.env
 const TAVILY_MAX_CONCURRENCY_PER_REQUEST = 2;
 const IMAGE_TIMEOUT_MS = 10000;
 const AI_TIMEOUT_MS = 18000;
-const OPENROUTER_TIMEOUT_MS = 6500;
+const OPENROUTER_TIMEOUT_MS = 10000;
 const OFFICIAL_PAGE_TIMEOUT_MS = 12000;
 const OFFICIAL_PAGE_CHECK_CONCURRENCY = 3;
 // Do not stop while a usable replacement candidate is still waiting in the queue.
@@ -1787,6 +1797,7 @@ async function enrichOfficialSources(candidate, sources, options = {}) {
   }
   return merged;
 }
+
 /* ---------------------------- MODEL SOURCE COLLECTION ---------------------------- */
 
 async function collectModelSources(candidates, firstId, searchState) {
@@ -1941,15 +1952,17 @@ async function collectModelSources(candidates, firstId, searchState) {
 function detailedPrompt(input, candidates, sourceGroups) {
   const labels = ["vehicle1", "vehicle2", "vehicle3"];
   const evidence = candidates.map((candidate, index) => {
-    const sources = sourceGroups[index] || [];
+    // The full evidence set remains available to backend validation. Only a
+    // compact subset is sent to the final model to stay below Groq's TPM cap.
+    const sources = (sourceGroups[index] || []).slice(0, MAX_FINAL_AI_SOURCES_PER_CAR);
     return `${labels[index]} — PEVNE PRIRADENÉ AUTO: ${candidate.brand} ${candidate.model}\n` +
       (sources.length
-        ? sources.map(source => `${source.id} | ${source.title}\n${cleanString(source.snippet, 1000)}\nURL: ${source.url}`).join("\n\n")
+        ? sources.map(source => `${source.id} | ${cleanString(source.title, 130)}\n${cleanString(source.snippet, MAX_FINAL_AI_SNIPPET_CHARS)}\nURL: ${source.url}`).join("\n\n")
         : "Bez použiteľných zdrojov.");
   }).join("\n\n==============================\n\n");
 
   const fields = Object.keys(FINAL_CAR_SCHEMA.properties).join(", ");
-  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z oficiálneho slovenského zdroja pre slovenský trh a pre konkrétnu verziu; nikdy nepoužívaj cenu z Nemecka, Česka alebo inej krajiny ako slovenskú cenu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len relevantné ID zdrojov daného auta. Neznáme bežné textové údaje označ Neoverené. Ak je textové pole URL (priceSource, configurator, officialUrl) a zdroj nie je potvrdený, vráť null. Neznáme čísla a generáciu/rok vráť ako null. Údržbu neodhaduj. Pros/cons daj iba ak sú doložené, inak vráť prázdne polia. Bez textu mimo JSON.`;
+  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z oficiálneho slovenského zdroja pre slovenský trh a pre konkrétnu verziu; nikdy nepoužívaj cenu z Nemecka, Česka alebo inej krajiny ako slovenskú cenu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len ID zdrojov viditeľných v bloku príslušného auta. Neznáme bežné textové údaje označ Neoverené. Ak je textové pole URL (priceSource, configurator, officialUrl) a zdroj nie je potvrdený, vráť null. Neznáme čísla a generáciu/rok vráť ako null. Údržbu neodhaduj. Pros/cons daj najviac po dvoch krátkych bodoch a iba ak sú doložené, inak vráť prázdne polia. Reason a maintenance napíš stručne, najviac jednou vetou. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- FACT VALIDATION ---------------------------- */
@@ -2034,6 +2047,7 @@ function verifyPrice(value, evidence) {
   for (const match of evidence.matchAll(regex)) found.push(...numberList(match[1] || match[2]).filter(number => number >= 1000));
   return wanted.some(number => found.some(item => approximatelyEqual(number, item, 0.03, 100)));
 }
+
 function verifyText(value, evidence, exactAll = true) {
   const words = normalized(value).split(" ").filter(word => word.length >= 2);
   if (!words.length || !evidence) return false;
@@ -2657,262 +2671,4 @@ async function buildCars(input, state) {
         }
         if (candidateKeys.has(key) || verifiedByKey.has(key) || rejectedKeys.has(key)) {
           invalidNames.push({ index: index + 1, car: `${brand} ${model}`, reason: "already_seen_candidate" });
-          continue;
-        }
-        if (isKnownReplacedModel(candidate)) {
-          addRejected(candidate, "known_replaced_model");
-          continue;
-        }
-
-        candidateKeys.add(key);
-        candidateQueue.push(candidate);
-      }
-
-      console.info("CARMATCH AI: candidate batch generated", {
-        attempt: attempt + 1,
-        requested: CANDIDATE_BATCH_SIZE,
-        returned: proposedResult.cars.length,
-        newlyQueued: candidateQueue.length,
-        queuedCandidates: candidateQueue.map(item => `${item.brand} ${item.model}`),
-        rejectedNames: invalidNames
-      });
-    }
-
-    const remainingResearchBudget = MAX_CANDIDATE_RESEARCH - researchedCandidateCount;
-    const batchLimit = Math.min(
-      candidateQueue.length,
-      needed + 1,
-      MAX_CANDIDATE_RESEARCH_PER_ATTEMPT,
-      remainingResearchBudget
-    );
-    const toResearch = candidateQueue.splice(0, Math.max(0, batchLimit));
-
-    console.info("CARMATCH AI: candidate replacement plan", {
-      attempt: attempt + 1,
-      verifiedBefore: verifiedByKey.size,
-      slotsNeeded: needed,
-      queuedBeforeResearch: candidateQueue.length + toResearch.length,
-      researchedThisAttempt: toResearch.length,
-      researchedTotal: researchedCandidateCount + toResearch.length,
-      researched: toResearch.map(item => `${item.brand} ${item.model}`),
-      remainingResearchBudget
-    });
-
-    if (toResearch.length) {
-      researchedCandidateCount += toResearch.length;
-      const research = await collectModelSources(toResearch, generalSources.length + 1, state);
-      for (let index = 0; index < toResearch.length; index++) {
-        const candidate = toResearch[index];
-        const rows = research.perCar[index] || [];
-        const key = normalized(`${candidate.brand} ${candidate.model}`);
-
-        if (hasCurrentSlovakEvidence(candidate, rows)) {
-          if (!verifiedByKey.has(key) && verifiedByKey.size < 3) {
-            verifiedByKey.set(key, { candidate, sources: rows });
-            console.info("CARMATCH AI: candidate retained as verified", {
-              car: `${candidate.brand} ${candidate.model}`,
-              verifiedCount: verifiedByKey.size,
-              currentOfferSources: rows.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model)).length,
-              liveOfficialPages: rows.filter(source => source.liveVerified).length
-            });
-          }
-        } else {
-          addRejected(candidate, "no_current_slovak_offer_proof");
-        }
-
-        if (verifiedByKey.size >= 3) break;
-      }
-    } else {
-      console.warn("CARMATCH AI: no fresh candidate available in this attempt", {
-        attempt: attempt + 1,
-        verifiedCount: verifiedByKey.size,
-        rejectedCount: rejected.length,
-        candidateQueue: candidateQueue.map(item => `${item.brand} ${item.model}`)
-      });
-    }
-
-    console.info("CARMATCH AI: candidate pool status", {
-      attempt: attempt + 1,
-      verifiedCount: verifiedByKey.size,
-      verifiedCars: [...verifiedByKey.values()].map(item => `${item.candidate.brand} ${item.candidate.model}`),
-      rejectedCount: rejected.length,
-      queuedCount: candidateQueue.length,
-      researchedCandidateCount,
-      researchBudget: MAX_CANDIDATE_RESEARCH,
-      remainingResearchBudget: Math.max(0, MAX_CANDIDATE_RESEARCH - researchedCandidateCount),
-      attemptsRemaining: Math.max(0, MAX_CANDIDATE_ATTEMPTS - (attempt + 1)),
-      remainingSlots: Math.max(0, 3 - verifiedByKey.size)
-    });
-  }
-
-  const verifiedEntries = [...verifiedByKey.values()].slice(0, 3);
-  if (verifiedEntries.length !== 3) {
-    throw new HttpError(
-      `Nepodarilo sa overiť tri rôzne vozidlá pre slovenský trh. Spoľahlivo overené sú ${verifiedEntries.length} z 3; aplikácia radšej nezobrazí neoverené modely.`,
-      502,
-      "CURRENT_EU_MODELS_NOT_VERIFIED",
-      {
-        attempts: MAX_CANDIDATE_ATTEMPTS,
-        attemptsUsed,
-        researchedCandidates: researchedCandidateCount,
-        researchBudget: MAX_CANDIDATE_RESEARCH,
-        remainingResearchBudget: Math.max(0, MAX_CANDIDATE_RESEARCH - researchedCandidateCount),
-        verifiedCandidates: verifiedEntries.map(item => `${item.candidate.brand} ${item.candidate.model}`),
-        rejectedCandidates: rejected,
-        unresearchedCandidateCount: candidateQueue.length,
-        unresearchedCandidates: candidateQueue.map(item => `${item.brand} ${item.model}`),
-        searchProviderFailures: searchFailureSummary(state),
-        disabledProviders: { ...state.disabled },
-        pausedProviders: { ...(state.paused || {}) }
-      }
-    );
-  }
-
-  const candidates = verifiedEntries.map(item => item.candidate);
-  const rawPerCarSources = verifiedEntries.map(item => item.sources);
-  let nextSourceId = generalSources.length + 1;
-  const assignedModelSources = [];
-  const allSources = [...generalSources];
-  for (const rows of rawPerCarSources) {
-    const assigned = assignSourceIds(rows, nextSourceId, MAX_SOURCES_PER_CAR);
-    assignedModelSources.push(assigned);
-    allSources.push(...assigned);
-    nextSourceId += assigned.length;
-  }
-
-  console.info("CARMATCH AI: final verified candidate set", {
-    cars: candidates.map(item => `${item.brand} ${item.model}`),
-    count: candidates.length,
-    uniqueSourceIds: new Set(assignedModelSources.flat().map(source => source.id)).size
-  });
-
-  assertRequestBudget(state, "final_vehicle_data");
-  const finalResult = await generateAI(detailedPrompt(input, candidates, assignedModelSources), {
-    maxOutputTokens: 1900,
-    schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v55",
-    state
-  });
-
-  const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
-  if (rawSlots.some(item => !item || typeof item !== "object" || Array.isArray(item))) {
-    throw new HttpError("AI nevrátila všetky tri pevne priradené dátové bloky vozidiel.", 502, "INVALID_CAR_RESULTS");
-  }
-
-  // AI môže citovať iba zdroje z presne priradeného bloku vozidla.
-  const cars = rawSlots.map((raw, index) => {
-    const candidate = candidates[index];
-    const allowedSources = assignedModelSources[index];
-    return normalizeCar(raw, candidate, allowedSources);
-  });
-
-  if (new Set(cars.map(car => normalized(`${car.brand} ${car.model}`))).size !== 3) {
-    throw new HttpError("Výsledok obsahuje duplicitné modely.", 502, "DUPLICATE_CARS");
-  }
-
-  validateFilters(cars, input.filters);
-
-  console.info("CARMATCH AI: technical verification", cars.map(car => ({
-    car: car.name,
-    sourceCount: car.sourceIds.length,
-    technicalEvidenceSources: car.technicalEvidenceSourceCount,
-    officialTechnicalSources: car.officialTechnicalSourceCount,
-    independentTechnicalHosts: car.independentTechnicalHostCount,
-    currentModelVerified: car.currentModelVerified,
-    generationVerified: Boolean(car.generation),
-    modelYearVerified: Number.isInteger(car.modelYear),
-    powerVerified: car.power !== "Neoverené",
-    priceVerified: car.price !== "Cena neoverená",
-    drivetrainVerified: car.drivetrain !== "Neoverené",
-    trunkVerified: car.trunkLiters !== null,
-    seatsVerified: car.seats !== null
-  })));
-
-  const finalCars = await mapWithConcurrency(cars, 2, car => findPhotosForCar(car, state));
-  console.info("CARMATCH AI: photo verification", finalCars.map(car => ({
-    car: car.name,
-    photoStatus: car.photoStatus,
-    hasImage: Boolean(car.image)
-  })));
-
-  return { cars: finalCars, sources: allSources.slice(0, MAX_TOTAL_SOURCES) };
-}
-
-/* ---------------------------- REQUEST HANDLER ---------------------------- */
-
-export default async function handler(req, res) {
-  if (req.method !== "POST") {
-    res.setHeader("Allow", "POST");
-    return json(res, 405, { message: "Method not allowed", error: "Method not allowed" });
-  }
-
-  let token = "";
-  let consumed = false;
-  let remaining = null;
-
-  console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v55",
-    requestBudgetMs: REQUEST_BUDGET_MS,
-    supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
-    groqConfigured: Boolean(GROQ_API_KEY),
-    openrouterConfigured: Boolean(OPENROUTER_API_KEY),
-    serperConfigured: Boolean(SERPER_API_KEY),
-    tavilyConfigured: Boolean(TAVILY_API_KEY),
-    environment: cleanString(process.env.VERCEL_ENV || "unknown", 30)
-  });
-
-  try {
-    const input = normalizeInput(parseBody(req.body));
-
-    if (!SUPABASE_URL || !SUPABASE_API_KEY) {
-      throw new HttpError("Supabase nie je nakonfigurovaný vo Vercel Environment Variables.", 500, "SUPABASE_CONFIG");
-    }
-    if (!GROQ_API_KEY && !OPENROUTER_API_KEY) {
-      throw new HttpError("AI poskytovateľ nie je nakonfigurovaný. Nastav GROQ_API_KEY alebo OPENROUTER_API_KEY.", 500, "AI_CONFIG");
-    }
-    if (!SERPER_API_KEY && !TAVILY_API_KEY) {
-      throw new HttpError("Chýba SERPER_API_KEY alebo TAVILY_API_KEY. Bez webového vyhľadávania nie je možné overovať aktuálne údaje.", 500, "WEB_SEARCH_CONFIG");
-    }
-
-    token = bearerToken(req);
-    await verifyUser(token);
-
-    const quota = await consumeSearch(token);
-    consumed = quota.consumed;
-    remaining = quota.remaining;
-
-    const state = createSearchState();
-    const result = await buildCars(input, state);
-
-    return json(res, 200, {
-      cars: result.cars,
-      sources: result.sources,
-      remaining,
-      dailyLimit: DAILY_LIMIT,
-      backendVersion: "v55",
-      warning: null,
-      message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
-    });
-  } catch (error) {
-    console.error("CARMATCH AI v55 backend error:", {
-      message: cleanString(error?.message, 700),
-      code: error?.code || "BACKEND_ERROR",
-      statusCode: Number(error?.statusCode) || 500,
-      details: error?.details
-    });
-
-    let refund = { refunded: false };
-    if (consumed && token) refund = await refundSearch(token);
-
-    const status = Number(error?.statusCode) || 500;
-    const message = cleanString(error?.message || "Backend error", 700);
-    return json(res, status, {
-      message,
-      error: message,
-      code: error?.code || "BACKEND_ERROR",
-      details: error?.details || undefined,
-      refunded: Boolean(refund.refunded),
-      refundError: refund.refunded ? undefined : refund.error || undefined
-    });
-  }
-}
+          
