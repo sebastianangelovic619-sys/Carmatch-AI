@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v59
+   CARMATCH AI — BACKEND v60
    Kompatibilita: frontend app.js v22
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -57,6 +57,21 @@
      sa nestrácali technické fakty uložené v štruktúrovaných dátach.
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
+
+   ZMENY v60:
+   - Oficiálne aktuálne slovenské cenníky PDF môžu dokazovať technické
+     vlastnosti, ale nikdy samy osebe nepotvrdzujú aktuálnu predajnosť.
+   - Počet sedadiel sa získava aj zo živých slovenských produktových stránok,
+     nielen z výsledkov označených ako technické špecifikácie.
+   - Rozšírené rozpoznávanie zápisov 7-miestny, 7-miestna, 7-miestne,
+     7-seat, numberOfSeats, seat_count a variantov 5/7 či 5+2.
+   - Rozšírený prioritný zoznam o Kia Sorento, Škoda Kodiaq a Volkswagen
+     Tayron; každý kandidát naďalej musí prejsť živým overením.
+   - Pridané predbežné odfiltrovanie modelov, ktorých dostupné oficiálne
+     slovenské ceny sú celé nad rozpočtom alebo ktorých doložený výkon
+     nedosahuje požadované minimum.
+   - Rozšírené cielené vyhľadávanie slovenských konfigurátorov a cenníkov.
+   - Diagnostika zobrazí zdroje, z ktorých sa rozpoznal počet sedadiel.
 
    ZMENY v59:
    - Pri požiadavke na 7+ miestne SUV sa najprv preverí prioritný zoznam
@@ -1201,7 +1216,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v59";
+  const schemaName = options.schemaName || "carmatch_response_v60";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -1436,9 +1451,11 @@ function isEuropeanManufacturerSource(brand, source) {
   if (nonEuropean) return false;
 
   const europeanTld = /\.(?:eu|at|be|bg|hr|cy|cz|dk|ee|fi|fr|de|gr|hu|ie|it|lv|lt|lu|mt|nl|pl|pt|ro|sk|si|es|se|uk|gb|ch|no|is)$/.test(host) || /\.co\.uk$/.test(host);
-  const path = normalized(url.pathname.replace(/[-_]/g, " "));
-  const europeanPath = /(?:^|\/)(?:sk|cz|de|fr|it|es|pl|nl|be|at|ie|pt|se|no|dk|fi|hu|ro|hr|si|bg|gr|uk|gb|ch|slovakia|slovensko|germany|deutschland|united kingdom|europe)(?:\/|$)/i.test(`/${path}/`) ||
-    /(?:^|\/)(?:[a-z]{2})[-_](?:sk|cz|de|fr|it|es|pl|nl|be|at|ie|pt|se|no|dk|fi|hu|ro|ch)(?:\/|$)/i.test(url.pathname);
+  // Keep URL separators intact here. Passing the pathname through normalized()
+  // removes slashes and made regional .com paths such as kia.com/sk invisible.
+  const rawPath = String(url.pathname || "").toLowerCase();
+  const europeanPath = /(?:^|\/)(?:sk|cz|de|fr|it|es|pl|nl|be|at|ie|pt|se|no|dk|fi|hu|ro|hr|si|bg|gr|uk|gb|ch|slovakia|slovensko|germany|deutschland|united kingdom|europe)(?:\/|$)/i.test(rawPath) ||
+    /(?:^|\/)(?:[a-z]{2})[-_](?:sk|cz|de|fr|it|es|pl|nl|be|at|ie|pt|se|no|dk|fi|hu|ro|ch)(?:\/|$)/i.test(rawPath);
   const content = `${source.title || ""} ${source.snippet || ""}`;
   const explicitEuropeanContext = mentionsEuropeanMarket(content);
   return europeanTld || europeanPath || (explicitEuropeanContext && hasCurrentSalePhrase(content));
@@ -1618,11 +1635,19 @@ function modelResearchQueries(candidate) {
     },
     {
       type: "official-country-offer",
-      // This query is already narrowly scoped to official Slovak domains.
-      // Use standard search (Serper first, Tavily only when results are sparse)
-      // to avoid spending Advanced-search latency on every rejected candidate.
+      // Search the official Slovak market page and current configurator/cennik.
       deep: false,
       query: countryOfferQuery
+    },
+    {
+      type: "official-slovak-configurator",
+      deep: true,
+      query: `${slovakSites || sites}"${brand}" "${model}" (konfigurator OR konfigurátor OR cenník OR cennik OR "7 miest" OR "7-miestna" OR "7-miestne" OR "7 seats") Slovensko ${year} ${year + 1}`
+    },
+    {
+      type: "official-current-price-list",
+      deep: false,
+      query: `${slovakSites || sites}"${brand}" "${model}" filetype:pdf (cennik OR cenník OR price list) ${year} MY${String(year).slice(-2)} technical data seats kW`
     },
     {
       type: "technical-specifications",
@@ -1664,7 +1689,7 @@ function candidatePrompt(
     ? `\nTieto modely už nevracaj: ${excluded.join("; ")}. Patria sem overené, zamietnuté aj už zaradené kandidáty.`
     : "";
 
-  return `Vyber presne ${batchSize} NOVÝCH, navzájom odlišných sériových automobilov pre slovenského zákazníka. Vráť iba platný JSON objekt v tvare {"cars":[{"brand":"značka","model":"oficiálny názov modelu"}]}. Pole cars musí obsahovať presne ${batchSize} položiek. V tomto zozname uvádzaj iba nové kandidáty; už overené vozidlá sa spravujú samostatne a nesmú sa opakovať.\nDátum: ${new Date().toISOString().slice(0, 10)}; aktuálny rok: ${year}.\nPožiadavka: ${input.naturalLanguage || "Používateľ zadal iba filtre."}\nFiltre: ${JSON.stringify(input.filters)}\n${input.filters.brandOrigin === "Germany" ? "Povinné obmedzenie: používaj iba nemecké automobilové značky (Audi, BMW, Mercedes-Benz, Volkswagen, Porsche, Opel, smart alebo MINI)." : ""}\nVšeobecné zdroje:\n${evidence || "Žiadne."}${excludedText}\n\nPravidlá výberu: vyber modely, ktoré skutočne spĺňajú zadanie a všetky filtre. Pri filtri počtu sedadiel over, že daný model/karoséria má požadovaný počet sedadiel; nesmieš ho iba dopísať do názvu. Pole model musí obsahovať iba oficiálny názov modelového radu, nie počet miest, výkon, objem motora, výbavu ani marketingový opis (napríklad nepíš „GLC 350 7-seat“, ale iba reálny oficiálny názov modelu). Ak si nie si istý počtom sedadiel, vyber iný model. Uprednostni nové autá, ktoré sa aktuálne dajú objednať na Slovensku a v Európe, nie bazárové alebo ukončené modely. Uprednostni značky a modely s aktívnou oficiálnou slovenskou stránkou výrobcu, konfigurátorom alebo aktuálnym slovenským cenníkom. Nepoužívaj čínske, americké ani iné regionálne verzie, ktoré sa nepredávajú v Európe (napríklad Volkswagen Atlas alebo ID.6). Nezamieňaj dlhý rázvor, odvodený model ani inú karosériu. Žiadne koncepty, prototypy ani pripravované generácie. Použi kanonický názov značky a presný obchodný názov modelového radu. Už overené, zamietnuté a zaradené kandidáty nikdy nevracaj. Ak nevieš, či sa model aktuálne predáva na Slovensku, uprednostni model s jasnejším oficiálnym dôkazom alebo vyber iný. Neuvádzaj technické údaje ani rok. Bez textu mimo JSON.`;
+  return `Vyber presne ${batchSize} NOVÝCH, navzájom odlišných sériových automobilov pre slovenského zákazníka. Vráť iba platný JSON objekt v tvare {"cars":[{"brand":"značka","model":"oficiálny názov modelu"}]}. Pole cars musí obsahovať presne ${batchSize} položiek. V tomto zozname uvádzaj iba nové kandidáty; už overené vozidlá sa spravujú samostatne a nesmú sa opakovať.\nDátum: ${new Date().toISOString().slice(0, 10)}; aktuálny rok: ${year}.\nPožiadavka: ${input.naturalLanguage || "Používateľ zadal iba filtre."}\nFiltre: ${JSON.stringify(input.filters)}\n${input.filters.brandOrigin === "Germany" ? "Povinné obmedzenie: používaj iba nemecké automobilové značky (Audi, BMW, Mercedes-Benz, Volkswagen, Porsche, Opel, smart alebo MINI)." : ""}\nVšeobecné zdroje:\n${evidence || "Žiadne."}${excludedText}\n\nPravidlá výberu: vyber modely, ktoré majú aspoň jednu konkrétnu aktuálnu slovenskú konfiguráciu spĺňajúcu všetky filtre vrátane ceny, výkonu a sedadiel. Pri filtri počtu sedadiel over, že daný model/karoséria má požadovaný počet sedadiel; nesmieš ho iba dopísať do názvu. Pole model musí obsahovať iba oficiálny názov modelového radu, nie počet miest, výkon, objem motora, výbavu ani marketingový opis (napríklad nepíš „GLC 350 7-seat“, ale iba reálny oficiálny názov modelu). Ak si nie si istý počtom sedadiel, vyber iný model. Uprednostni nové autá, ktoré sa aktuálne dajú objednať na Slovensku a v Európe, nie bazárové alebo ukončené modely. Uprednostni značky a modely s aktívnou oficiálnou slovenskou stránkou výrobcu, konfigurátorom alebo aktuálnym slovenským cenníkom. Nepoužívaj čínske, americké ani iné regionálne verzie, ktoré sa nepredávajú v Európe (napríklad Volkswagen Atlas alebo ID.6). Nezamieňaj dlhý rázvor, odvodený model ani inú karosériu. Žiadne koncepty, prototypy ani pripravované generácie. Použi kanonický názov značky a presný obchodný názov modelového radu. Už overené, zamietnuté a zaradené kandidáty nikdy nevracaj. Ak nevieš, či sa model aktuálne predáva na Slovensku, uprednostni model s jasnejším oficiálnym dôkazom alebo vyber iný. Neuvádzaj technické údaje ani rok. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- OFFICIAL PAGE LIVE CHECK ---------------------------- */
@@ -1895,6 +1920,7 @@ async function collectModelSources(candidates, firstId, searchState) {
     const offerTypes = new Set([
       "official-european-catalogue",
       "official-country-offer",
+      "official-slovak-configurator",
       "market-price-and-status"
     ]);
     const offerQueries = queries.filter(item => offerTypes.has(item.type));
@@ -2174,17 +2200,22 @@ function extractSeatCountsFromEvidence(value) {
 
   // Numeric forms: "7 seats", "7-seat", "7 seater", "7 miestne", "sedadiel: 7".
   const digitPatterns = [
-    /\b(\d)\s*(?:seats?|seater|passengers?|persons?|people|miest(?:ny|ne|na|nych)?|sedad(?:iel|la|lovy|love)?|osob)\b/g,
-    /\b(?:number of seats|numberofseats|vehicle seating capacity|vehicleseatingcapacity|seating capacity|seat capacity|seat count|seats?|seating|passengers?|persons?|people|pocet sedadiel|pocet miest|sedadiel|sedadla|miest)\s*(?:(?:is|of|up to|at most|az|pre)\s*)?(\d)\b/g,
+    /\b(\d)\s*[-–—]?\s*(?:seats?|seater|passengers?|persons?|people|miest\w*|sedad\w*|osob\w*)\b/g,
+    /\b(?:number of seats|numberofseats|vehicle seating capacity|vehicleseatingcapacity|seating capacity|seat capacity|seat count|seat_count|seats?|seating|passengers?|persons?|people|pocet sedadiel|pocet miest|sedadiel|sedadla|miest)\s*(?:(?:is|of|up to|at most|az|pre)\s*)?(\d)\b/g,
+    /\b(?:numberOfSeats|vehicleSeatingCapacity|seatingCapacity|seat_count)\s*[\"']?\s*[:=]\s*[\"']?(\d)\b/gi,
     /\bseating for (\d)\b/g,
-    /\b(?:up to|for|pre|az)\s*(\d)\s*(?:passengers?|persons?|people|seats?|miest|sedadiel|osob)\b/g
+    /\b(?:up to|for|pre|az)\s*(\d)\s*(?:passengers?|persons?|people|seats?|miest\w*|sedad\w*|osob\w*)\b/g
   ];
   for (const pattern of digitPatterns) {
     for (const match of text.matchAll(pattern)) add(match[1]);
   }
+  // Slovak/Czech marketing commonly writes "7-miestne", "7-miestna"
+  // and "7-miestny" with a hyphen; accept those forms explicitly.
+  for (const match of text.matchAll(/\b([2-9])\s*[-–—]\s*(?:miest(?:ny|ne|na|nych)?|sedadlov\w*|seater|seat)\b/g)) add(match[1]);
+
   // Ranges/options such as "5-7 seats", "5 to 7 seats" and "5 or 7 seats".
   const rangePatterns = [
-    /\b([2-9])\s*(?:-|–|—|to|or|and|\/)\s*([2-9])\s*(?:seats?|seater|passengers?|persons?|people|miest(?:ny|ne|na)?|sedad(?:iel|la)?|osob)\b/gi,
+    /\b([2-9])\s*(?:-|–|—|to|or|and|\/)\s*([2-9])\s*(?:seats?|seater|passengers?|persons?|people|miest\w*|sedad\w*|osob\w*)\b/gi,
     /\b([2-9])\s*(?:-|–|—|to|or|and|\/)\s*([2-9])\s*(?:seat|seating|passenger|sedad|miest)/gi
   ];
   for (const pattern of rangePatterns) {
@@ -2206,10 +2237,10 @@ function extractSeatCountsFromEvidence(value) {
     two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
     dva: 2, dve: 2, tri: 3, styri: 4, pat: 5, sest: 6, sedem: 7, osem: 8, devat: 9
   };
-  const seatWords = "(?:seats?|seater|passengers?|persons?|people|miest(?:ny|ne|na)?|sedad(?:iel|la)?|osob)";
+  const seatWords = "(?:seats?|seater|passengers?|persons?|people|miest\\w*|sedad\\w*|osob\\w*)";
   for (const [word, number] of Object.entries(words)) {
     const before = new RegExp(`\\b${word}\\s*${seatWords}\\b`, "i");
-    const after = new RegExp(`\\b(?:seats?|seating capacity|passengers?|persons?|people|sedadiel|miest)\\s*(?:of|for|up to|az|pre)?\\s*${word}\\b`, "i");
+    const after = new RegExp(`\\b(?:seats?|seating capacity|passengers?|persons?|people|sedad\\w*|miest\\w*)\\s*(?:of|for|up to|az|pre)?\\s*${word}\\b`, "i");
     if (before.test(text) || after.test(text)) add(number);
   }
 
@@ -2384,18 +2415,56 @@ function parsePowerKw(value) {
   return match ? Number(match[1].replace(",", ".")) : null;
 }
 
+function candidateEvidenceFeasibility(candidate, sources, filters) {
+  const relevant = (sources || []).filter(source =>
+    isTrustedVehicleSource(candidate.brand, source) &&
+    isOfficialManufacturerSource(candidate.brand, source) &&
+    isEuropeanManufacturerSource(candidate.brand, source) &&
+    vehicleMatchesSource(candidate, source));
+  const evidence = relevant.map(textOfSource).join("\n");
+  const euroAmounts = [];
+  const euroPattern = /(?:€\s*|EUR\s*)(\d[\d\s.,]{2,})|(\d[\d\s.,]{2,})\s*(?:€|EUR)(?![A-Za-z])/gi;
+  for (const match of evidence.matchAll(euroPattern)) {
+    const amount = parsePriceNumber(match[1] || match[2]);
+    if (amount !== null && amount >= 8000 && amount <= 500000) euroAmounts.push(amount);
+  }
+  const powerKw = [
+    ...[...evidence.matchAll(/(\d+(?:[.,]\d+)?)\s*kW\b/gi)].map(match => Number(match[1].replace(",", "."))),
+    ...[...evidence.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:PS|CV|KS|hp|bhp)\b/gi)].map(match => Number(match[1].replace(",", ".")) / 1.35962)
+  ].filter(value => Number.isFinite(value) && value >= 20 && value <= 1000);
+  const minimumPrice = euroAmounts.length ? Math.min(...euroAmounts) : null;
+  const maximumPowerKw = powerKw.length ? Math.max(...powerKw) : null;
+  return {
+    relevantOfficialSources: relevant.length,
+    minimumOfficialPriceEUR: minimumPrice,
+    maximumPublishedPowerKw: maximumPowerKw,
+    overBudget: Boolean(filters?.budget && minimumPrice !== null && minimumPrice > Number(filters.budget)),
+    belowPower: Boolean(filters?.power && maximumPowerKw !== null && maximumPowerKw < Number(filters.power))
+  };
+}
+
 function isCurrentTechnicalFactSource(brand, source, model) {
-  if (!source || isLowTrustSource(source) || isSpeculativeSource(source) || isMediaOrArchive(source)) return false;
+  if (!source || isLowTrustSource(source) || isSpeculativeSource(source)) return false;
   const raw = [source.title || "", source.snippet || "", source.url || ""].join(" ");
   if (!modelMatchesText(model, raw) || isExplicitModelUnavailable(raw)) return false;
 
   const official = isOfficialManufacturerSource(brand, source) && isEuropeanManufacturerSource(brand, source);
+  const isPdf = /\.pdf(?:$|[?#])/i.test(String(source.url || ""));
+  const currentYear = new Date().getUTCFullYear();
+  const currentDatedOfficialPdf = official && isPdf &&
+    isSlovakManufacturerSource(brand, source) &&
+    new RegExp(`\\b(?:${currentYear}|${currentYear + 1}|MY${String(currentYear).slice(-2)}|MY${String(currentYear + 1).slice(-2)})\\b`, "i").test(raw) &&
+    /(?:\bkW\b|\bPS\b|\bhp\b|\bWLTP\b|\bseats?\b|\bseating\b|\bsedad\w*\b|\bmiest\w*\b|\blit(?:re|er)s?\b|\bmm\b|cenn[ií]k)/i.test(raw);
+  // PDFs are never allowed to prove that a model is currently on sale.
+  // A dated current-year official Slovak PDF may only support technical facts.
+  if (isMediaOrArchive(source) && !currentDatedOfficialPdf) return false;
+
   if (official) {
+    if (currentDatedOfficialPdf) return true;
     // A live-checked exact OEM product page is current technical evidence even
     // when the page itself does not contain a literal "currently available" phrase.
     if (source.liveVerified === true && isProductPagePath(source.url, model)) return true;
     if (isCurrentModelEvidence(brand, source, model)) return true;
-    const currentYear = new Date().getUTCFullYear();
     const currentDated = new RegExp(`\\b(?:${currentYear - 1}|${currentYear}|${currentYear + 1})\\b`).test(raw);
     const containsVehicleData = /(?:€|\bEUR\b|\bkW\b|\bPS\b|\bCV\b|\bhp\b|\bWLTP\b|\bseats?\b|\bseating\b|\bpassengers?\b|\bnumberOfSeats\b|\bvehicleSeatingCapacity\b|\bsedad\w*\b|\bmiest\w*\b|\bosob\w*\b|\blit(?:re|er)s?\b|\bmm\b)/i.test(raw);
     return currentDated && containsVehicleData;
@@ -2484,7 +2553,10 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
   const officialPriceEvidence = officialPriceEvidenceSources.map(textOfSource).join("\n\n");
   const price = verifyPrice(rawPrice, officialPriceEvidence) ? rawPrice : "Cena neoverená";
 
-  const seatResolution = resolveVerifiedSeatCount(identity.brand, technicalEvidenceSources, raw.seats, Number(filters.seats) || 0);
+  const seatEvidenceSources = [...new Map([...technicalEvidenceSources, ...marketEvidenceSources]
+    .filter(source => isTrustedVehicleSource(identity.brand, source))
+    .map(source => [source.url, source])).values()];
+  const seatResolution = resolveVerifiedSeatCount(identity.brand, seatEvidenceSources, raw.seats, Number(filters.seats) || 0);
   const seats = seatResolution.selected;
   const trunkRaw = raw.trunkLiters ?? raw.trunk ?? raw.bootSpace;
   const trunkLiters = hasCorroboratedTechnicalSupport(identity.brand, technicalEvidenceSources,
@@ -2553,6 +2625,7 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
     consumptionWltp,
     seats,
     verifiedSeatOptions: seatResolution.options,
+    seatEvidenceSourceCount: seatEvidenceSources.length,
     trunkLiters,
     drivetrain: textField(raw.drivetrain || raw.drive),
     fuel: textField(raw.fuel),
@@ -2824,26 +2897,19 @@ function priorityCandidateSeeds(input) {
   const asksSuv = /\b(?:suv|crossover|sport utility|terenne|terenne vozidlo)\b/.test(requestText);
   if (requestedSeats < 7 || !asksSuv || filters.brandOrigin === "Germany") return [];
 
-  // These are search leads, not verified recommendations. Every entry still
-  // has to pass the same live Slovak-offer, current-model and seat-evidence
-  // gates as AI-generated candidates. The chosen powertrain/trim is checked
-  // later against the exact user filters and its own technical evidence.
+  // These are search leads, not verified recommendations. They are ordered
+  // to put plausible 7-seat variants with 150+ kW and Slovak-market pages first.
   const pool = [
-    { brand: "Hyundai", model: "Santa Fe" },
     { brand: "Nissan", model: "X-Trail" },
+    { brand: "Hyundai", model: "Santa Fe" },
+    { brand: "Kia", model: "Sorento" },
     { brand: "Mazda", model: "CX-80" },
     { brand: "Peugeot", model: "5008" },
+    { brand: "Škoda", model: "Kodiaq" },
+    { brand: "Volkswagen", model: "Tayron" },
     { brand: "Hyundai", model: "IONIQ 9" },
     { brand: "Kia", model: "EV9" }
   ];
-  const minimumPower = Number(filters.power) || 0;
-  if (minimumPower <= 150) {
-    pool.push(
-      { brand: "Volkswagen", model: "Tayron" },
-      { brand: "Škoda", model: "Kodiaq" }
-    );
-  }
-  if (minimumPower <= 142) pool.push({ brand: "Kia", model: "Sorento" });
   return pool.filter(candidate => !filters.avoid || !brandIsAvoided(candidate.brand, filters.avoid));
 }
 
@@ -2905,7 +2971,7 @@ async function buildCars(input, state) {
         {
           maxOutputTokens: 1400,
           schema: CANDIDATE_SCHEMA,
-          schemaName: `carmatch_candidates_v59_${attempt + 1}`,
+          schemaName: `carmatch_candidates_v60_${attempt + 1}`,
           state
         }
       );
@@ -3003,16 +3069,36 @@ async function buildCars(input, state) {
           const candidateTechnicalSources = rows
             .filter(source => isTrustedVehicleSource(candidate.brand, source))
             .filter(source => isCurrentTechnicalFactSource(candidate.brand, source, candidate.model));
+          const candidateMarketSources = rows
+            .filter(source => isTrustedVehicleSource(candidate.brand, source))
+            .filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model));
+          const candidateSeatSources = [...new Map([...candidateTechnicalSources, ...candidateMarketSources]
+            .map(source => [source.url, source])).values()];
           const candidateSeats = input.filters.seats
-            ? verifiedSeatCounts(candidate.brand, candidateTechnicalSources)
+            ? verifiedSeatCounts(candidate.brand, candidateSeatSources)
             : [];
+          const feasibility = candidateEvidenceFeasibility(candidate, rows, input.filters);
+          if (feasibility.overBudget || feasibility.belowPower) {
+            addRejected(candidate, feasibility.overBudget ? "official_price_above_budget" : "published_power_below_minimum");
+            console.info("CARMATCH AI: candidate failed price/power prefilter", {
+              car: `${candidate.brand} ${candidate.model}`,
+              filters: { budget: input.filters.budget || null, minimumPowerKw: input.filters.power || null },
+              evidence: feasibility
+            });
+            continue;
+          }
           if (input.filters.seats && !candidateSeats.some(count => count >= input.filters.seats)) {
             addRejected(candidate, "requested_seat_capacity_not_verified");
             console.info("CARMATCH AI: candidate failed seating filter", {
               car: `${candidate.brand} ${candidate.model}`,
               requestedMinimum: input.filters.seats,
               verifiedSeatOptions: candidateSeats,
-              technicalSources: candidateTechnicalSources.length
+              technicalSources: candidateTechnicalSources.length,
+              seatEvidenceSources: candidateSeatSources.map(source => ({
+                title: cleanString(source.title, 120),
+                host: sourceHost(source),
+                parsedSeatOptions: [...extractSeatCountsFromEvidence(textOfSource(source))]
+              })).filter(source => source.parsedSeatOptions.length).slice(0, 5)
             });
             continue;
           }
@@ -3023,7 +3109,9 @@ async function buildCars(input, state) {
               verifiedCount: verifiedByKey.size,
               currentOfferSources: rows.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model)).length,
               liveOfficialPages: rows.filter(source => source.liveVerified).length,
-              verifiedSeatOptions: candidateSeats
+              verifiedSeatOptions: candidateSeats,
+              officialPriceEvidenceEUR: feasibility.minimumOfficialPriceEUR,
+              publishedPowerMaximumKw: feasibility.maximumPublishedPowerKw
             });
           }
         } else {
@@ -3109,7 +3197,7 @@ async function buildCars(input, state) {
   const finalResult = await generateAI(finalPrompt, {
     maxOutputTokens: 2200,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v59",
+    schemaName: "carmatch_vehicle_results_v60",
     state
   });
 
@@ -3188,7 +3276,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v59",
+    backendVersion: "v60",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -3230,12 +3318,12 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v59",
+      backendVersion: "v60",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v59 backend error:", {
+    console.error("CARMATCH AI v60 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
