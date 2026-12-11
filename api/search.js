@@ -1,8 +1,8 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v54
-   Kompatibilita: frontend app.js v21
+   CARMATCH AI — BACKEND v55
+   Kompatibilita: frontend app.js v22
    Endpoint: POST /api/search
    package.json: { "type": "module" }
 
@@ -17,6 +17,17 @@
      technické rešerše sa spustia až po potvrdení aktuálnej ponuky.
    - Pri neúspešnom overení sa zachová prísna ochrana proti zobrazovaniu
      neaktuálnych modelov; chyba obsahuje aj zoznam nepreverených kandidátov.
+
+   ZMENY v55:
+   - Jeden časový rozpočet pre celé vyhľadávanie; externé API volania
+     dostanú len toľko času, koľko zostáva pred bezpečným ukončením.
+   - Kontrola rozpočtu pred rešeršou, AI, živým overením a fotografiami;
+     vyčerpanie času sa vráti ako čitateľná chyba a spustí refund kvóty.
+   - Fotografia je nepovinný doplnok: jej nedostupnosť nezruší tri inak
+     overené autá; frontend v22 zobrazí placeholder a skúsi vlastný fallback.
+   - Opravené parsovanie tisícových oddeľovačov, rozpoznanie generácie
+     s diakritikou a vylúčenie značiek aj cez bežné skratky (napr. VW).
+   - Doplnená diagnostika verzie backendu a časového rozpočtu.
 
    ZMENY v54:
    - Opravené oddelenie dôkazu aktuálnej slovenskej ponuky od dôkazu
@@ -164,6 +175,8 @@ const MAX_CANDIDATE_RESEARCH_PER_ATTEMPT = 4;
 const MARKET_SOURCES_PER_CAR = 4;
 const TECHNICAL_SOURCES_PER_CAR = MAX_SOURCES_PER_CAR - MARKET_SOURCES_PER_CAR;
 const MAX_OFFICIAL_PAGE_BYTES = 1_300_000;
+const REQUEST_BUDGET_MS = Math.max(45000, Math.min(250000, Number(process.env.CARMATCH_REQUEST_BUDGET_MS) || 240000));
+const REQUEST_SAFETY_BUFFER_MS = 12000;
 
 const SUPABASE_URL = String(process.env.SUPABASE_URL || "").replace(/\/+$/, "");
 const SUPABASE_API_KEY =
@@ -368,8 +381,39 @@ function isTimeoutError(error) {
     /timed?\s*out|timeout|časový\s+limit|prekročil.{0,30}limit|požiadavka.{0,30}limit/i.test(`${name} ${code} ${message}`);
 }
 
+function remainingRequestMs(state) {
+  return Number.isFinite(state?.deadlineAt)
+    ? Math.max(0, state.deadlineAt - Date.now())
+    : Number.POSITIVE_INFINITY;
+}
+
+function assertRequestBudget(state, operation = "request") {
+  const remaining = remainingRequestMs(state);
+  if (remaining <= REQUEST_SAFETY_BUFFER_MS) {
+    throw new HttpError(
+      "Vyhľadávanie dosiahlo bezpečnostný časový limit. Skús požiadavku zopakovať; neoverené údaje sa nezobrazia.",
+      504,
+      "REQUEST_TIME_BUDGET_EXHAUSTED",
+      { operation, remainingMs: Math.max(0, remaining) }
+    );
+  }
+}
+
+function boundedTimeout(state, requestedMs) {
+  assertRequestBudget(state, "external_request");
+  const requested = Math.max(1, Number(requestedMs) || 1);
+  const remaining = remainingRequestMs(state);
+  if (!Number.isFinite(remaining)) return requested;
+  const available = remaining - REQUEST_SAFETY_BUFFER_MS;
+  // Never exceed the remaining request budget, even near its deadline.
+  return Math.max(1, Math.min(requested, available));
+}
+
 function createSearchState() {
+  const startedAt = Date.now();
   return {
+    startedAt,
+    deadlineAt: startedAt + REQUEST_BUDGET_MS,
     disabled: { serper: false, tavily: false, serperImages: false },
     // A transient timeout pauses Tavily only for this one search request.
     // It is not a permanent provider disable and is reset on the next request.
@@ -578,14 +622,14 @@ function buildGeneralQuery(input) {
   return parts.filter(Boolean).join("; ").slice(0, 1500);
 }
 
-async function serperSearch(query, type = "search", num = 8) {
+async function serperSearch(query, type = "search", num = 8, state = null) {
   if (!SERPER_API_KEY) return [];
   const endpoint = type === "images" ? "images" : "search";
   const response = await fetchWithTimeout(`https://google.serper.dev/${endpoint}`, {
     method: "POST",
     headers: { "X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json" },
     body: JSON.stringify({ q: query, gl: "sk", hl: "en", num })
-  }, type === "images" ? IMAGE_TIMEOUT_MS : SEARCH_TIMEOUT_MS);
+  }, boundedTimeout(state, type === "images" ? IMAGE_TIMEOUT_MS : SEARCH_TIMEOUT_MS));
   const data = await responseJson(response);
   if (!response.ok) {
     const error = new Error(cleanString(data?.message || data?.error || `Serper ${endpoint} HTTP ${response.status}`, 400));
@@ -596,10 +640,10 @@ async function serperSearch(query, type = "search", num = 8) {
   return type === "images" ? (data.images || []) : (data.organic || []);
 }
 
-async function tavilySearch(query, options = {}) {
+async function tavilySearch(query, options = {}, state = null) {
   if (!TAVILY_API_KEY) return [];
   const deep = options.deep === true;
-  const timeoutMs = deep ? TAVILY_DEEP_TIMEOUT_MS : TAVILY_BASIC_TIMEOUT_MS;
+  const timeoutMs = boundedTimeout(state, deep ? TAVILY_DEEP_TIMEOUT_MS : TAVILY_BASIC_TIMEOUT_MS);
 
   try {
     const response = await fetchWithTimeout("https://api.tavily.com/search", {
@@ -670,10 +714,11 @@ async function searchSources(query, state = createSearchState(), options = {}) {
     if (!SERPER_API_KEY || state.disabled.serper || state.paused?.serper) return [];
     attempted++;
     try {
-      const rows = await serperSearch(query, "search", 8);
+      const rows = await serperSearch(query, "search", 8, state);
       succeeded++;
       return rows || [];
     } catch (error) {
+      if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
       recordSearchFailure(state, "serper", error);
       console.warn("CARMATCH AI: Serper search failed", {
         statusCode: Number(error?.statusCode) || null,
@@ -692,10 +737,11 @@ async function searchSources(query, state = createSearchState(), options = {}) {
       if (state.disabled.tavily || state.paused?.tavily) return [];
       attempted++;
       try {
-        const rows = await tavilySearch(query, options);
+        const rows = await tavilySearch(query, options, state);
         succeeded++;
         return rows || [];
       } catch (error) {
+        if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
         recordSearchFailure(state, "tavily", error);
         const timedOut = isTimeoutError(error);
         const firstTimeout = timedOut && !state.paused.tavily;
@@ -857,7 +903,7 @@ function shouldFallbackToJsonObject(statusCode, data) {
   return /failed to validate json|generated json does not match|schema validation|json schema|response format.*not supported|structured output.*not supported|does not support.*schema/.test(message);
 }
 
-async function callChat(provider, apiKey, model, prompt, maxTokens, schema, schemaName) {
+async function callChat(provider, apiKey, model, prompt, maxTokens, schema, schemaName, state = null) {
   const endpoint = provider === "groq"
     ? "https://api.groq.com/openai/v1/chat/completions"
     : "https://openrouter.ai/api/v1/chat/completions";
@@ -909,6 +955,10 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 
     let response;
     try {
+      const providerTimeout = boundedTimeout(
+        state,
+        provider === "openrouter" ? OPENROUTER_TIMEOUT_MS : AI_TIMEOUT_MS
+      );
       response = await fetchWithTimeout(
         endpoint,
         {
@@ -916,9 +966,10 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
           headers,
           body: JSON.stringify(body)
         },
-        provider === "openrouter" ? OPENROUTER_TIMEOUT_MS : AI_TIMEOUT_MS
+        providerTimeout
       );
     } catch (error) {
+      if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
       const wrapped = new Error(`AI poskytovateľ ${provider} neodpovedal: ${cleanString(error?.message, 250)}`);
       wrapped.statusCode = 503;
       wrapped.provider = provider;
@@ -1056,7 +1107,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v54";
+  const schemaName = options.schemaName || "carmatch_response_v55";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -1068,10 +1119,11 @@ async function generateAI(prompt, options = {}) {
 
     for (const model of models) {
       try {
-        const result = await callChat("groq", GROQ_API_KEY, model, prompt, maxTokens, schema, schemaName);
+        const result = await callChat("groq", GROQ_API_KEY, model, prompt, maxTokens, schema, schemaName, options.state || null);
         console.info("CARMATCH AI: model accepted", { provider: "groq", model });
         return result;
       } catch (error) {
+        if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
         errors.push(`Groq ${model}: ${cleanString(error?.message, 250)}`);
         console.error("CARMATCH AI: Groq model failed", {
           model,
@@ -1095,10 +1147,11 @@ async function generateAI(prompt, options = {}) {
       .split(",").map(item => item.trim()).filter(Boolean).slice(0, 3);
     for (const model of models) {
       try {
-        const result = await callChat("openrouter", OPENROUTER_API_KEY, model, prompt, maxTokens, schema, schemaName);
+        const result = await callChat("openrouter", OPENROUTER_API_KEY, model, prompt, maxTokens, schema, schemaName, options.state || null);
         console.info("CARMATCH AI: model accepted", { provider: "openrouter", model });
         return result;
       } catch (error) {
+        if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
         errors.push(`OpenRouter ${model}: ${cleanString(error?.message, 250)}`);
         console.error("CARMATCH AI: OpenRouter model failed", {
           model,
@@ -1243,6 +1296,16 @@ function phrasePresent(haystack, phrase) {
 
 function brandMatchesText(brand, value) {
   return brandAliases(brand).some(alias => phrasePresent(value, alias));
+}
+
+function brandIsAvoided(brand, avoidText) {
+  const avoid = cleanString(avoidText, MAX_FILTER_TEXT);
+  if (!avoid) return false;
+  const aliases = [...new Set([
+    ...brandAliases(brand),
+    normalized(canonicalizeBrand(brand))
+  ])].filter(Boolean);
+  return aliases.some(alias => phrasePresent(avoid, alias));
 }
 
 function modelMatchesText(model, value) {
@@ -1589,11 +1652,12 @@ async function discardOfficialResponse(response) {
   try { await response.body?.cancel(); } catch (_) {}
 }
 
-async function verifyOfficialPage(candidate, source) {
+async function verifyOfficialPage(candidate, source, state = null) {
   const url = safeHttpsUrl(source?.url);
   if (!url || !isOfficialManufacturerSource(candidate.brand, source) || !isEuropeanManufacturerSource(candidate.brand, source)) return null;
   if (!vehicleMatchesSource(candidate, source) && !modelMatchesText(candidate.model, url)) return null;
 
+  const firstPageTimeout = boundedTimeout(state, OFFICIAL_PAGE_TIMEOUT_MS);
   try {
     let response = await fetchWithTimeout(url, {
       method: "GET",
@@ -1602,7 +1666,7 @@ async function verifyOfficialPage(candidate, source) {
         Accept: "text/html,application/xhtml+xml",
         "User-Agent": "Mozilla/5.0 (compatible; CARMATCH-AI/1.0; +https://carmatchai.vercel.app)"
       }
-    }, OFFICIAL_PAGE_TIMEOUT_MS);
+    }, firstPageTimeout);
 
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const redirect = sameHostRedirect(response.headers.get("location"), url, candidate.brand);
@@ -1615,7 +1679,7 @@ async function verifyOfficialPage(candidate, source) {
           Accept: "text/html,application/xhtml+xml",
           "User-Agent": "Mozilla/5.0 (compatible; CARMATCH-AI/1.0; +https://carmatchai.vercel.app)"
         }
-      }, OFFICIAL_PAGE_TIMEOUT_MS);
+      }, boundedTimeout(state, OFFICIAL_PAGE_TIMEOUT_MS));
     }
 
     if (!response.ok) {
@@ -1674,6 +1738,7 @@ async function verifyOfficialPage(candidate, source) {
       liveUnavailable
     };
   } catch (error) {
+    if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
     console.info("CARMATCH AI: official page could not be live-checked", {
       car: `${candidate.brand} ${candidate.model}`,
       host: sourceHost(source),
@@ -1688,6 +1753,7 @@ async function verifyOfficialPage(candidate, source) {
 
 async function enrichOfficialSources(candidate, sources, options = {}) {
   const requireSlovak = options.requireSlovak !== false;
+  const state = options.state || null;
   const candidates = sources
     .filter(source => isOfficialManufacturerSource(candidate.brand, source) && isEuropeanManufacturerSource(candidate.brand, source) && (!requireSlovak || isSlovakManufacturerSource(candidate.brand, source)))
     .filter(source => vehicleMatchesSource(candidate, source) || modelMatchesText(candidate.model, source.url))
@@ -1705,7 +1771,7 @@ async function enrichOfficialSources(candidate, sources, options = {}) {
     })
     .slice(0, 5);
 
-  const checked = await mapWithConcurrency(candidates, OFFICIAL_PAGE_CHECK_CONCURRENCY, source => verifyOfficialPage(candidate, source));
+  const checked = await mapWithConcurrency(candidates, OFFICIAL_PAGE_CHECK_CONCURRENCY, source => verifyOfficialPage(candidate, source, state));
   const merged = [...sources];
   const seen = new Set(sources.map(source => source.url));
   for (const source of checked) {
@@ -1739,7 +1805,7 @@ async function collectModelSources(candidates, firstId, searchState) {
       try {
         return await searchSources(item.query, searchState, { deep: item.deep, type: item.type });
       } catch (error) {
-        if (error?.code === "WEB_SEARCH_UNAVAILABLE") throw error;
+        if (["WEB_SEARCH_UNAVAILABLE", "REQUEST_TIME_BUDGET_EXHAUSTED"].includes(error?.code)) throw error;
         console.warn("CARMATCH AI: model search failed", {
           car: `${candidate.brand} ${candidate.model}`,
           type: item.type,
@@ -1771,7 +1837,7 @@ async function collectModelSources(candidates, firstId, searchState) {
     // cannot pass the mandatory market-availability check.
     const offerGroups = await runQueries(offerQueries);
     const trustedOfferSources = prepareTrusted(offerGroups);
-    const enrichedOfferSources = await enrichOfficialSources(candidate, trustedOfferSources);
+    const enrichedOfferSources = await enrichOfficialSources(candidate, trustedOfferSources, { state: searchState });
     const offerSelected = [...enrichedOfferSources]
       .sort((a, b) => {
         const proof = source => Number(source.liveVerified === true && source.liveSaleEvidence === true) * 100 +
@@ -1807,7 +1873,7 @@ async function collectModelSources(candidates, firstId, searchState) {
     // Official European spec/product pages are live-checked too. A German or
     // French manufacturer page can support technical facts, but never proves
     // that the car is currently offered in Slovakia.
-    const enrichedTechnicalSources = await enrichOfficialSources(candidate, trustedTechnicalSources, { requireSlovak: false });
+    const enrichedTechnicalSources = await enrichOfficialSources(candidate, trustedTechnicalSources, { requireSlovak: false, state: searchState });
 
     const combinedByUrl = new Map();
     for (const source of [...enrichedOfferSources, ...enrichedTechnicalSources]) {
@@ -1947,7 +2013,10 @@ function verifyUnitNumber(value, evidence, unitPattern, tolerance = 0.03, minimu
   const amount = parseNumeric(value);
   if (amount === null || !evidence) return false;
   const regex = new RegExp(`(\\d+(?:[.,]\\d+)?)\\s*${unitPattern}`, "gi");
-  return [...evidence.matchAll(regex)].some(match => approximatelyEqual(amount, Number(match[1].replace(",", ".")), tolerance, minimum));
+  return [...evidence.matchAll(regex)].some(match => {
+    const found = parseNumeric(match[1]);
+    return found !== null && approximatelyEqual(amount, found, tolerance, minimum);
+  });
 }
 
 function verifySeats(value, evidence) {
@@ -2299,7 +2368,7 @@ function validateFilters(cars, filters) {
       const amount = car.price === "Cena neoverená" ? null : parseNumeric(car.price);
       if (amount === null || amount > filters.budget) throw new HttpError(`${car.name}: cenu sa nepodarilo potvrdiť v rámci zadaného rozpočtu.`, 502, "FILTER_NOT_VERIFIED");
     }
-    if (filters.avoid && normalized(filters.avoid).split(" ").some(token => token && normalized(car.brand).includes(token))) {
+    if (filters.avoid && brandIsAvoided(car.brand, filters.avoid)) {
       throw new HttpError(`${car.name}: značka je uvedená medzi značkami, ktorým sa chceš vyhnúť.`, 502, "FILTER_NOT_VERIFIED");
     }
     if (filters.drive && (car.drivetrain === "Neoverené" || !drivetrainMatches(car.drivetrain, filters.drive))) {
@@ -2324,10 +2393,13 @@ function generationPhotoMatch(value, car) {
   const generation = cleanString(car.generation, 100);
   if (!generation) return false;
   const hay = normalized(value);
+  const normalizedGeneration = normalized(generation);
   const codes = generation.match(/\b[A-Z]{1,3}\d{2,4}\b/gi) || [];
   if (codes.length) return codes.every(code => hay.includes(normalized(code)));
 
-  const ordinal = generation.match(/\b([1-9])\s*\.\s*generacia\b/i);
+  // normalized() removes punctuation/diacritics, so both "3. generácia"
+  // and "3 generacia" are handled consistently.
+  const ordinal = normalizedGeneration.match(/\b([1-9])\s+generacia\b/);
   if (ordinal) {
     const aliases = {
       1: /\b(?:first|1st|i)\s*[- ]?generation\b/,
@@ -2395,7 +2467,7 @@ async function searchSerperPhotos(car, state) {
   for (const query of queries) {
     let rows = [];
     try {
-      rows = await serperSearch(query, "images", 12);
+      rows = await serperSearch(query, "images", 12, state);
     } catch (error) {
       recordSearchFailure(state, "serper", error);
       if ([400, 401, 403, 429].includes(Number(error?.statusCode))) state.disabled.serperImages = true;
@@ -2427,7 +2499,7 @@ async function searchSerperPhotos(car, state) {
   return output;
 }
 
-async function searchCommonsPhotos(car) {
+async function searchCommonsPhotos(car, state = null) {
   const hint = car.generation || (car.modelYear ? ` ${car.modelYear}` : ` ${new Date().getUTCFullYear()}`);
   const query = `${car.brand} ${car.model}${hint}`;
   const params = new URLSearchParams({
@@ -2441,7 +2513,7 @@ async function searchCommonsPhotos(car) {
       "User-Agent": "CARMATCH-AI/1.0 (https://carmatchai.vercel.app)",
       "Api-User-Agent": "CARMATCH-AI/1.0 (https://carmatchai.vercel.app)"
     }
-  }, IMAGE_TIMEOUT_MS);
+  }, boundedTimeout(state, IMAGE_TIMEOUT_MS));
   if (!response.ok) throw new Error(`Wikimedia HTTP ${response.status}`);
   const data = await responseJson(response);
   if (data?.error) throw new Error(cleanString(data.error.info || data.error.code, 200));
@@ -2471,13 +2543,21 @@ async function searchCommonsPhotos(car) {
 }
 
 async function findPhotosForCar(car, state) {
+  // Photo discovery is optional: never sacrifice otherwise verified cars just
+  // because an image provider is slow or has no exact-generation photograph.
+  if (remainingRequestMs(state) <= REQUEST_SAFETY_BUFFER_MS + 1500) {
+    return {
+      ...car,
+      image: "", imageUrl: "", photoSource: "", imageCandidates: [], images: [], photoStatus: "unavailable"
+    };
+  }
   let photos = [];
   if (SERPER_API_KEY && !state?.disabled?.serperImages && !state?.disabled?.serper) {
     try { photos = await searchSerperPhotos(car, state); }
     catch (error) { console.warn("CARMATCH AI: Serper photo search failed", { car: car.name, message: cleanString(error?.message, 220) }); }
   }
   if (!photos.length) {
-    try { photos = await searchCommonsPhotos(car); }
+    try { photos = await searchCommonsPhotos(car, state); }
     catch (error) { console.warn("CARMATCH AI: Wikimedia photo search failed", { car: car.name, message: cleanString(error?.message, 220) }); }
   }
 
@@ -2506,6 +2586,7 @@ async function findPhotosForCar(car, state) {
 /* ---------------------------- MAIN SEARCH ---------------------------- */
 
 async function buildCars(input, state) {
+  assertRequestBudget(state, "general_research");
   const generalSourcesRaw = await searchSources(buildGeneralQuery(input), state, { deep: true });
   const generalSources = assignSourceIds(generalSourcesRaw, 1, 5);
   const rejected = [];
@@ -2528,6 +2609,7 @@ async function buildCars(input, state) {
   };
 
   for (let attempt = 0; attempt < MAX_CANDIDATE_ATTEMPTS; attempt++) {
+    assertRequestBudget(state, "candidate_selection");
     if (verifiedByKey.size >= 3 || researchedCandidateCount >= MAX_CANDIDATE_RESEARCH) break;
     attemptsUsed = attempt + 1;
 
@@ -2544,7 +2626,8 @@ async function buildCars(input, state) {
         {
           maxOutputTokens: 1400,
           schema: CANDIDATE_SCHEMA,
-          schemaName: `carmatch_candidates_v54_${attempt + 1}`
+          schemaName: `carmatch_candidates_v55_${attempt + 1}`,
+          state
         }
       );
 
@@ -2604,88 +2687,4 @@ async function buildCars(input, state) {
       MAX_CANDIDATE_RESEARCH_PER_ATTEMPT,
       remainingResearchBudget
     );
-    const toResearch = candidateQueue.splice(0, Math.max(0, batchLimit));
-
-    console.info("CARMATCH AI: candidate replacement plan", {
-      attempt: attempt + 1,
-      verifiedBefore: verifiedByKey.size,
-      slotsNeeded: needed,
-      queuedBeforeResearch: candidateQueue.length + toResearch.length,
-      researchedThisAttempt: toResearch.length,
-      researchedTotal: researchedCandidateCount + toResearch.length,
-      researched: toResearch.map(item => `${item.brand} ${item.model}`),
-      remainingResearchBudget
-    });
-
-    if (toResearch.length) {
-      researchedCandidateCount += toResearch.length;
-      const research = await collectModelSources(toResearch, generalSources.length + 1, state);
-      for (let index = 0; index < toResearch.length; index++) {
-        const candidate = toResearch[index];
-        const rows = research.perCar[index] || [];
-        const key = normalized(`${candidate.brand} ${candidate.model}`);
-
-        if (hasCurrentSlovakEvidence(candidate, rows)) {
-          if (!verifiedByKey.has(key) && verifiedByKey.size < 3) {
-            verifiedByKey.set(key, { candidate, sources: rows });
-            console.info("CARMATCH AI: candidate retained as verified", {
-              car: `${candidate.brand} ${candidate.model}`,
-              verifiedCount: verifiedByKey.size,
-              currentOfferSources: rows.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model)).length,
-              liveOfficialPages: rows.filter(source => source.liveVerified).length
-            });
-          }
-        } else {
-          addRejected(candidate, "no_current_slovak_offer_proof");
-        }
-
-        if (verifiedByKey.size >= 3) break;
-      }
-    } else {
-      console.warn("CARMATCH AI: no fresh candidate available in this attempt", {
-        attempt: attempt + 1,
-        verifiedCount: verifiedByKey.size,
-        rejectedCount: rejected.length,
-        candidateQueue: candidateQueue.map(item => `${item.brand} ${item.model}`)
-      });
-    }
-
-    console.info("CARMATCH AI: candidate pool status", {
-      attempt: attempt + 1,
-      verifiedCount: verifiedByKey.size,
-      verifiedCars: [...verifiedByKey.values()].map(item => `${item.candidate.brand} ${item.candidate.model}`),
-      rejectedCount: rejected.length,
-      queuedCount: candidateQueue.length,
-      researchedCandidateCount,
-      researchBudget: MAX_CANDIDATE_RESEARCH,
-      remainingResearchBudget: Math.max(0, MAX_CANDIDATE_RESEARCH - researchedCandidateCount),
-      attemptsRemaining: Math.max(0, MAX_CANDIDATE_ATTEMPTS - (attempt + 1)),
-      remainingSlots: Math.max(0, 3 - verifiedByKey.size)
-    });
-  }
-
-  const verifiedEntries = [...verifiedByKey.values()].slice(0, 3);
-  if (verifiedEntries.length !== 3) {
-    throw new HttpError(
-      `Nepodarilo sa overiť tri rôzne vozidlá pre slovenský trh. Spoľahlivo overené sú ${verifiedEntries.length} z 3; aplikácia radšej nezobrazí neoverené modely.`,
-      502,
-      "CURRENT_EU_MODELS_NOT_VERIFIED",
-      {
-        attempts: MAX_CANDIDATE_ATTEMPTS,
-        attemptsUsed,
-        researchedCandidates: researchedCandidateCount,
-        researchBudget: MAX_CANDIDATE_RESEARCH,
-        remainingResearchBudget: Math.max(0, MAX_CANDIDATE_RESEARCH - researchedCandidateCount),
-        verifiedCandidates: verifiedEntries.map(item => `${item.candidate.brand} ${item.candidate.model}`),
-        rejectedCandidates: rejected,
-        unresearchedCandidateCount: candidateQueue.length,
-        unresearchedCandidates: candidateQueue.map(item => `${item.brand} ${item.model}`),
-        searchProviderFailures: searchFailureSummary(state),
-        disabledProviders: { ...state.disabled },
-        pausedProviders: { ...(state.paused || {}) }
-      }
-    );
-  }
-
-  const candidates = verifiedEntries.map(item => item.candidate);
-  const rawPerCarSources = verifiedEntries.map(item => item.sources);
+    cons
