@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v51
+   CARMATCH AI — BACKEND v52
    Kompatibilita: frontend app.js v21
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -17,6 +17,16 @@
      technické rešerše sa spustia až po potvrdení aktuálnej ponuky.
    - Pri neúspešnom overení sa zachová prísna ochrana proti zobrazovaniu
      neaktuálnych modelov; chyba obsahuje aj zoznam nepreverených kandidátov.
+
+   ZMENY v52:
+   - Tavily advanced search už nesťahuje celé raw_content pri každom výsledku;
+     používa relevantné snippets/chunks, čo znižuje latenciu požiadavky.
+   - Deep Tavily má vlastný timeout (14 s), basic Tavily vlastný timeout (9 s).
+   - Tavily má limit dvoch súbežných požiadaviek na jeden request.
+   - Pri prvom timeout-e sa Tavily pozastaví iba do konca aktuálneho requestu;
+     Serper pokračuje a ďalšie otázky sa zbytočne nezasekávajú na rovnakom timeoute.
+   - Timeout sa loguje ako TAVILY_TIMEOUT / HTTP 504, nie ako neznáma chyba.
+   - Po novom requeste sa Tavily automaticky skúsi znova; nejde o trvalé vypnutie.
 
    ZMENY v50:
    - Úspešne overené modely sa uchovávajú medzi pokusmi; ďalšie pokusy
@@ -103,6 +113,11 @@ const MAX_AI_OUTPUT_TOKENS = 2400;
 const AUTH_TIMEOUT_MS = 8000;
 const RPC_TIMEOUT_MS = 8000;
 const SEARCH_TIMEOUT_MS = 11000;
+// Tavily Advanced is inherently slower than ordinary search. Keep a separate
+// bounded timeout and allow deployments to tune it without changing code.
+const TAVILY_BASIC_TIMEOUT_MS = Math.max(5000, Math.min(15000, Number(process.env.TAVILY_BASIC_TIMEOUT_MS) || 9000));
+const TAVILY_DEEP_TIMEOUT_MS = Math.max(7000, Math.min(20000, Number(process.env.TAVILY_DEEP_TIMEOUT_MS) || 14000));
+const TAVILY_MAX_CONCURRENCY_PER_REQUEST = 2;
 const IMAGE_TIMEOUT_MS = 10000;
 const AI_TIMEOUT_MS = 18000;
 const OPENROUTER_TIMEOUT_MS = 6500;
@@ -308,19 +323,53 @@ async function mapWithConcurrency(items, concurrency, worker) {
   return output;
 }
 
+function isTimeoutError(error) {
+  const name = String(error?.name || "");
+  const code = String(error?.code || "");
+  const message = String(error?.message || "");
+  return name === "TimeoutError" || name === "AbortError" ||
+    code === "FETCH_TIMEOUT" || code === "TAVILY_TIMEOUT" ||
+    /timed?\s*out|timeout|časový\s+limit|prekročil.{0,30}limit|požiadavka.{0,30}limit/i.test(`${name} ${code} ${message}`);
+}
+
 function createSearchState() {
   return {
     disabled: { serper: false, tavily: false, serperImages: false },
+    // A transient timeout pauses Tavily only for this one search request.
+    // It is not a permanent provider disable and is reset on the next request.
+    paused: { serper: false, tavily: false },
+    tavilyGate: { active: 0, queue: [] },
     failures: []
   };
 }
 
+async function withTavilySlot(state, worker) {
+  const gate = state.tavilyGate;
+  if (gate.active < TAVILY_MAX_CONCURRENCY_PER_REQUEST) {
+    gate.active++;
+  } else {
+    // The slot is transferred by the finishing request; do not increment it
+    // again after waking, otherwise bursts could exceed the concurrency cap.
+    await new Promise(resolve => gate.queue.push(resolve));
+  }
+  try {
+    return await worker();
+  } finally {
+    const next = gate.queue.shift();
+    if (next) next();
+    else gate.active = Math.max(0, gate.active - 1);
+  }
+}
+
 function recordSearchFailure(state, provider, error) {
   if (!state?.disabled || !state?.failures) return;
-  const statusCode = Number(error?.statusCode) || null;
+  const timedOut = isTimeoutError(error);
+  const statusCode = Number(error?.statusCode) || (timedOut ? 504 : null);
   state.failures.push({
     provider,
     statusCode,
+    code: cleanString(error?.code || "", 80),
+    timedOut,
     message: cleanString(error?.message || "Neznáma chyba", 240)
   });
   if (state.failures.length > 16) state.failures.shift();
@@ -331,6 +380,8 @@ function searchFailureSummary(state) {
   return (state?.failures || []).slice(-8).map(item => ({
     provider: item.provider,
     statusCode: item.statusCode,
+    code: item.code || undefined,
+    timedOut: item.timedOut === true,
     message: item.message
   }));
 }
@@ -512,33 +563,55 @@ async function serperSearch(query, type = "search", num = 8) {
 async function tavilySearch(query, options = {}) {
   if (!TAVILY_API_KEY) return [];
   const deep = options.deep === true;
-  const response = await fetchWithTimeout("https://api.tavily.com/search", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      api_key: TAVILY_API_KEY,
-      query,
-      search_depth: deep ? "advanced" : "basic",
-      topic: "general",
-      max_results: deep ? 7 : 6,
-      include_answer: false,
-      include_raw_content: deep ? "text" : false,
-      ...(deep ? { chunks_per_source: 2 } : {})
-    })
-  }, SEARCH_TIMEOUT_MS);
-  const data = await responseJson(response);
-  if (!response.ok) {
-    const error = new Error(cleanString(data?.message || `Tavily HTTP ${response.status}`, 400));
-    error.statusCode = response.status;
-    error.provider = "tavily";
+  const timeoutMs = deep ? TAVILY_DEEP_TIMEOUT_MS : TAVILY_BASIC_TIMEOUT_MS;
+
+  try {
+    const response = await fetchWithTimeout("https://api.tavily.com/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        api_key: TAVILY_API_KEY,
+        query,
+        search_depth: deep ? "advanced" : "basic",
+        topic: "general",
+        // Fewer high-relevance results are sufficient because Serper is
+        // queried in parallel and vehicle research uses multiple focused queries.
+        max_results: deep ? 5 : 6,
+        include_answer: false,
+        // Avoid fetching full page bodies for every candidate result. Tavily
+        // documents that raw-content extraction can increase response latency.
+        include_raw_content: false,
+        ...(deep ? { chunks_per_source: 2 } : {})
+      })
+    }, timeoutMs);
+
+    const data = await responseJson(response);
+    if (!response.ok) {
+      const error = new Error(cleanString(data?.message || `Tavily HTTP ${response.status}`, 400));
+      error.statusCode = response.status;
+      error.provider = "tavily";
+      error.code = `TAVILY_HTTP_${response.status}`;
+      throw error;
+    }
+
+    return (Array.isArray(data.results) ? data.results : []).map(item => ({
+      title: item.title,
+      link: item.url,
+      snippet: item.content,
+      raw_content: item.raw_content
+    }));
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      error.name = "TimeoutError";
+      error.code = "TAVILY_TIMEOUT";
+      error.statusCode = 504;
+      error.provider = "tavily";
+      error.timeoutMs = timeoutMs;
+      error.timedOut = true;
+      error.message = `Tavily ${deep ? "advanced" : "basic"} search prekročil časový limit ${timeoutMs} ms.`;
+    }
     throw error;
   }
-  return (data.results || []).map(item => ({
-    title: item.title,
-    link: item.url,
-    snippet: item.content,
-    raw_content: item.raw_content
-  }));
 }
 
 function normalizeSource(item) {
@@ -558,7 +631,7 @@ async function searchSources(query, state = createSearchState(), options = {}) {
   let succeeded = 0;
 
   const runSerper = async () => {
-    if (!SERPER_API_KEY || state.disabled.serper) return [];
+    if (!SERPER_API_KEY || state.disabled.serper || state.paused?.serper) return [];
     attempted++;
     try {
       const rows = await serperSearch(query, "search", 8);
@@ -566,23 +639,49 @@ async function searchSources(query, state = createSearchState(), options = {}) {
       return rows || [];
     } catch (error) {
       recordSearchFailure(state, "serper", error);
-      console.warn("CARMATCH AI: Serper search failed", { statusCode: Number(error?.statusCode) || null, message: cleanString(error?.message, 250) });
+      console.warn("CARMATCH AI: Serper search failed", {
+        statusCode: Number(error?.statusCode) || null,
+        code: error?.code || null,
+        message: cleanString(error?.message, 250)
+      });
       return [];
     }
   };
 
   const runTavily = async () => {
-    if (!TAVILY_API_KEY || state.disabled.tavily) return [];
-    attempted++;
-    try {
-      const rows = await tavilySearch(query, options);
-      succeeded++;
-      return rows || [];
-    } catch (error) {
-      recordSearchFailure(state, "tavily", error);
-      console.warn("CARMATCH AI: Tavily search failed", { statusCode: Number(error?.statusCode) || null, deep: options.deep === true, message: cleanString(error?.message, 250) });
-      return [];
-    }
+    if (!TAVILY_API_KEY || state.disabled.tavily || state.paused?.tavily) return [];
+
+    return withTavilySlot(state, async () => {
+      // A parallel request may have timed out while this one waited for a slot.
+      if (state.disabled.tavily || state.paused?.tavily) return [];
+      attempted++;
+      try {
+        const rows = await tavilySearch(query, options);
+        succeeded++;
+        return rows || [];
+      } catch (error) {
+        recordSearchFailure(state, "tavily", error);
+        const timedOut = isTimeoutError(error);
+        const firstTimeout = timedOut && !state.paused.tavily;
+        if (timedOut) state.paused.tavily = true;
+
+        const logData = {
+          statusCode: Number(error?.statusCode) || (timedOut ? 504 : null),
+          code: error?.code || null,
+          deep: options.deep === true,
+          timedOut,
+          timeoutMs: Number(error?.timeoutMs) || (options.deep === true ? TAVILY_DEEP_TIMEOUT_MS : TAVILY_BASIC_TIMEOUT_MS),
+          pausedForThisRequest: timedOut,
+          message: cleanString(error?.message, 250)
+        };
+        if (firstTimeout) {
+          console.warn("CARMATCH AI: Tavily timed out; pausing Tavily for the remainder of this request", logData);
+        } else {
+          console.warn("CARMATCH AI: Tavily search failed", logData);
+        }
+        return [];
+      }
+    });
   };
 
   if (options.deep === true) {
@@ -592,11 +691,14 @@ async function searchSources(query, state = createSearchState(), options = {}) {
     if (serperRows.length < 3) tavilyRows = await runTavily();
   }
 
-  const unavailable = (!SERPER_API_KEY || state.disabled.serper) && (!TAVILY_API_KEY || state.disabled.tavily);
+  const serperUnavailable = !SERPER_API_KEY || state.disabled.serper || state.paused?.serper;
+  const tavilyUnavailable = !TAVILY_API_KEY || state.disabled.tavily || state.paused?.tavily;
+  const unavailable = serperUnavailable && tavilyUnavailable;
   if (!succeeded && (attempted > 0 || unavailable)) {
     throw new HttpError("Webové vyhľadávanie nie je momentálne dostupné. Skontroluj API kľúče Serper a Tavily vo Verceli.", 503, "WEB_SEARCH_UNAVAILABLE", {
       attemptedProviders: attempted,
       disabledProviders: { ...state.disabled },
+      pausedProviders: { ...(state.paused || {}) },
       providerFailures: searchFailureSummary(state),
       query: cleanString(query, 240)
     });
@@ -616,6 +718,7 @@ async function searchSources(query, state = createSearchState(), options = {}) {
     mode: options.deep === true ? "deep-combined" : "standard",
     serper: serperRows.length,
     tavily: tavilyRows.length,
+    tavilyPausedForRequest: state.paused?.tavily === true,
     accepted: output.length
   });
   return output;
@@ -917,7 +1020,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v51";
+  const schemaName = options.schemaName || "carmatch_response_v52";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -2222,7 +2325,7 @@ async function buildCars(input, state) {
         {
           maxOutputTokens: 1400,
           schema: CANDIDATE_SCHEMA,
-          schemaName: `carmatch_candidates_v51_${attempt + 1}`
+          schemaName: `carmatch_candidates_v52_${attempt + 1}`
         }
       );
 
@@ -2353,7 +2456,8 @@ async function buildCars(input, state) {
         rejectedCandidates: rejected,
         unresearchedCandidates: candidateQueue.map(item => `${item.brand} ${item.model}`),
         searchProviderFailures: searchFailureSummary(state),
-        disabledProviders: { ...state.disabled }
+        disabledProviders: { ...state.disabled },
+        pausedProviders: { ...(state.paused || {}) }
       }
     );
   }
@@ -2379,7 +2483,7 @@ async function buildCars(input, state) {
   const finalResult = await generateAI(detailedPrompt(input, candidates, assignedModelSources), {
     maxOutputTokens: 1700,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v51"
+    schemaName: "carmatch_vehicle_results_v52"
   });
 
   const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
@@ -2476,7 +2580,7 @@ export default async function handler(req, res) {
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v51 backend error:", {
+    console.error("CARMATCH AI v52 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
