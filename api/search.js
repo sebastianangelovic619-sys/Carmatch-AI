@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v57
+   CARMATCH AI — BACKEND v58
    Kompatibilita: frontend app.js v22
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -57,6 +57,15 @@
      sa nestrácali technické fakty uložené v štruktúrovaných dátach.
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
+
+   ZMENY v58:
+   - Robustné získavanie počtu sedadiel z číselných, textových, rozsahových
+     a štruktúrovaných údajov (EN/SK/CZ); rozlišovanie 5/7 a 5+2 konfigurácie.
+   - Sedadlá sa overujú cez aktuálne technické zdroje, oficiálny európsky
+     zdroj alebo dva nezávislé dôveryhodné hosty.
+   - Kandidát bez dôkazu požadovaného počtu sedadiel sa vyradí ešte pred
+     finálnou AI odpoveďou; systém pokračuje hľadaním náhrady.
+   - Diagnostika uvádza potvrdené počty sedadiel a požadované minimum.
 
    ZMENY v57:
    - Prirodzený jazyk sa mení na skutočné tvrdé filtre (rozpočet, počet miest,
@@ -321,11 +330,19 @@ function inferNaturalLanguageFilters(query) {
   }
 
   // Passenger count means at least this many seats, never merely a body-style hint.
-  const seatsMatch = text.match(/\b(?:pre|aspon|min(?:imalne)?|od)\s*(\d{1,2})\s*(?:osob|miest|sedadiel|sedadlo|seat|seater)\b/) ||
-    text.match(/\b(\d{1,2})\s*(?:osob|miest|sedadiel|sedadlo|miestne|miestny|sedadlove|sedadlovy|seat|seater)\b/);
+  const seatsMatch = text.match(/\b(?:pre|aspon|min(?:imalne)?|od)\s*(\d{1,2})\s*(?:osob|osoby|miest|miestami|sedadiel|sedadlo|sedadlami|seat|seater)\b/) ||
+    text.match(/\b(\d{1,2})\s*(?:osob|osoby|miest|miestami|miestne|miestny|sedadiel|sedadlo|sedadlami|sedadlove|sedadlovy|seat|seater)\b/);
   if (seatsMatch) {
     const seats = Number(seatsMatch[1]);
     if (seats >= 2 && seats <= 9) inferred.seats = seats;
+  } else {
+    const seatWords = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, dva: 2, dve: 2, tri: 3, styri: 4, pat: 5, sest: 6, sedem: 7, osem: 8, devat: 9 };
+    for (const [word, number] of Object.entries(seatWords)) {
+      if (new RegExp(`\\b(?:pre|aspon|min(?:imalne)?|od)?\\s*${word}\\s*(?:osob|osoby|miest|miestami|sedadiel|sedadlo|sedadlami|seat|seater)\\b`).test(text)) {
+        inferred.seats = number;
+        break;
+      }
+    }
   }
   if (/\bsuv\b/i.test(text)) inferred.body = "SUV";
 
@@ -1172,7 +1189,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v55";
+  const schemaName = options.schemaName || "carmatch_response_v58";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -1558,8 +1575,8 @@ function technicalSourceScore(candidate, source) {
   if (isEuropeanManufacturerSource(candidate.brand, source)) score += 10;
   if (source.liveVerified === true) score += 15;
   if (modelMatchesText(candidate.model, source.title)) score += 12;
-  if (/(?:technical data|technical specifications|specifications|technical sheet|data sheet|dimensions|wltp|engine|power|performance|boot capacity|trunk capacity|technical details)/.test(title)) score += 40;
-  if (/(?:\bkw\b|\bhp\b|\bps\b|\bcv\b|\bwltp\b|\bmm\b|\blitres?\b|\bliters?\b|\bseats?\b|\bawd\b|\bfwd\b|\brwd\b)/.test(body)) score += 30;
+  if (/(?:technical data|technical specifications|specifications|technical sheet|data sheet|dimensions|wltp|engine|power|performance|boot capacity|trunk capacity|technical details|seating|seat capacity|passenger capacity|vehicle data|vehicle specifications)/.test(title)) score += 40;
+  if (/(?:\bkw\b|\bhp\b|\bps\b|\bcv\b|\bwltp\b|\bmm\b|\blitres?\b|\bliters?\b|\bseats?\b|\bseating\b|\bpassengers?\b|\bpersons?\b|\bnumberofseats\b|\bvehicleseatingcapacity\b|\bsedad\w*\b|\bmiest\w*\b|\bosob\w*\b|\bawd\b|\bfwd\b|\brwd\b)/.test(body)) score += 30;
   if (hasCurrentSalePhrase(body)) score += 3;
   if (isMediaOrArchive(source)) score -= 70;
   if (isExplicitModelUnavailable(body)) score -= 100;
@@ -1598,12 +1615,12 @@ function modelResearchQueries(candidate) {
     {
       type: "technical-specifications",
       deep: true,
-      query: `"${brand}" "${model}" official European technical data specifications power kW drivetrain boot seats WLTP length`
+      query: `"${brand}" "${model}" official Europe technical specifications power kW drivetrain boot WLTP length number of seats seating capacity passenger capacity 5 7 seat configuration`
     },
     {
       type: "technical-facts-table",
       deep: false,
-      query: `${sites}"${brand}" "${model}" technical data table engine power kW PS hp WLTP l/100km seats boot capacity litres dimensions mm fuel gearbox drivetrain Europe`
+      query: `${sites}"${brand}" "${model}" technical data table engine power kW PS hp WLTP l/100km numberOfSeats seating capacity passenger capacity 7-seat 7-seater sedadiel miest dimensions mm fuel gearbox drivetrain Europe`
     },
     {
       type: "generation-and-model-year",
@@ -2017,7 +2034,7 @@ function promptEvidenceSnippet(value, maxLength = MAX_FINAL_AI_SNIPPET_CHARS) {
     let score = 0;
     if (/(?:\bkW\b|\bPS\b|\bhp\b|\bCV\b)/i.test(segment)) score += 5;
     if (/\bWLTP\b|l\s*\/\s*100\s*km|kWh/i.test(segment)) score += 5;
-    if (/\b(?:seats?|seating|sedad|miest|persons?)\b/i.test(segment)) score += 4;
+    if (/\b(?:seats?|seating|seat capacity|passenger capacity|number of seats|numberofseats|vehicleSeatingCapacity|sedad|miest|osob|persons?|people)\b/i.test(segment)) score += 8;
     if (/\b(?:boot|trunk|luggage|batozin|kufor|lit(?:re|er)s?)\b/i.test(segment)) score += 4;
     if (/\b(?:mm|wheelbase|length|dimensions|dlzka)\b/i.test(segment)) score += 3;
     if (/\b(?:quattro|4motion|4matic|xdrive|AWD|FWD|RWD|drivetrain|transmission|gearbox|prevodovka)\b/i.test(segment)) score += 3;
@@ -2065,7 +2082,7 @@ function detailedPrompt(input, candidates, sourceGroups) {
   }).join("\n\n==============================\n\n");
 
   const fields = Object.keys(FINAL_CAR_SCHEMA.properties).join(", ");
-  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Dôkladne vyplň každé pole, pre ktoré sa presná hodnota nachádza v priložených dôkazoch; nevynechaj ju len preto, že je ukrytá v technickom úryvku. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z oficiálneho slovenského zdroja pre slovenský trh a pre konkrétnu verziu; nikdy nepoužívaj cenu z Nemecka, Česka alebo inej krajiny ako slovenskú cenu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. Ak zdroje uvádzajú viac motorov alebo variantov, nevyberaj ľubovoľný výkon ani spotrebu; uveď iba jednoznačne priraditeľný údaj alebo presne označený rozsah. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len ID zdrojov viditeľných v bloku príslušného auta. Neznáme bežné textové údaje označ Neoverené. Ak je textové pole URL (priceSource, configurator, officialUrl) a zdroj nie je potvrdený, vráť null. Neznáme čísla a generáciu/rok vráť ako null. Údržbu neodhaduj. Pros/cons daj najviac po dvoch krátkych bodoch a iba ak sú doložené, inak vráť prázdne polia. Reason a maintenance napíš stručne, najviac jednou vetou. Bez textu mimo JSON.`;
+  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Dôkladne vyplň každé pole, pre ktoré sa presná hodnota nachádza v priložených dôkazoch; nevynechaj ju len preto, že je ukrytá v technickom úryvku. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z oficiálneho slovenského zdroja pre slovenský trh a pre konkrétnu verziu; nikdy nepoužívaj cenu z Nemecka, Česka alebo inej krajiny ako slovenskú cenu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Pri sedadlách rozlišuj štandardnú a voliteľnú konfiguráciu; ak zdroj uvádza napríklad 5 alebo 7 miest, uveď najvyšší potvrdený počet iba ako dostupnú konfiguráciu a nevydávaj ho za štandard. Samotná zmienka o treťom rade bez uvedeného počtu miest nestačí. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. Ak zdroje uvádzajú viac motorov alebo variantov, nevyberaj ľubovoľný výkon ani spotrebu; uveď iba jednoznačne priraditeľný údaj alebo presne označený rozsah. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len ID zdrojov viditeľných v bloku príslušného auta. Neznáme bežné textové údaje označ Neoverené. Ak je textové pole URL (priceSource, configurator, officialUrl) a zdroj nie je potvrdený, vráť null. Neznáme čísla a generáciu/rok vráť ako null. Údržbu neodhaduj. Pros/cons daj najviac po dvoch krátkych bodoch a iba ak sú doložené, inak vráť prázdne polia. Reason a maintenance napíš stručne, najviac jednou vetou. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- FACT VALIDATION ---------------------------- */
@@ -2134,11 +2151,80 @@ function verifyUnitNumber(value, evidence, unitPattern, tolerance = 0.03, minimu
   });
 }
 
+function extractSeatCountsFromEvidence(value) {
+  const raw = String(value || "");
+  const text = normalized(raw);
+  const counts = new Set();
+  const add = value => {
+    const number = Number(value);
+    if (Number.isInteger(number) && number >= 2 && number <= 9) counts.add(number);
+  };
+
+  // Numeric forms: "7 seats", "7-seat", "7 seater", "7 miestne", "sedadiel: 7".
+  const digitPatterns = [
+    /\b(\d)\s*(?:seats?|seater|passengers?|persons?|people|miest(?:ny|ne|na|nych)?|sedad(?:iel|la|lovy|love)?|osob)\b/g,
+    /\b(?:number of seats|numberofseats|vehicle seating capacity|vehicleseatingcapacity|seating capacity|seat capacity|seat count|seats?|seating|passengers?|persons?|people|pocet sedadiel|pocet miest|sedadiel|sedadla|miest)\s*(?:(?:is|of|up to|at most|az|pre)\s*)?(\d)\b/g,
+    /\bseating for (\d)\b/g,
+    /\b(?:up to|for|pre|az)\s*(\d)\s*(?:passengers?|persons?|people|seats?|miest|sedadiel|osob)\b/g
+  ];
+  for (const pattern of digitPatterns) {
+    for (const match of text.matchAll(pattern)) add(match[1]);
+  }
+  // Ranges/options such as "5-7 seats", "5 to 7 seats" and "5 or 7 seats".
+  const rangePatterns = [
+    /\b([2-9])\s*(?:-|–|—|to|or|and|\/)\s*([2-9])\s*(?:seats?|seater|passengers?|persons?|people|miest(?:ny|ne|na)?|sedad(?:iel|la)?|osob)\b/gi,
+    /\b([2-9])\s*(?:-|–|—|to|or|and|\/)\s*([2-9])\s*(?:seat|seating|passenger|sedad|miest)/gi
+  ];
+  for (const pattern of rangePatterns) {
+    for (const match of raw.matchAll(pattern)) { add(match[1]); add(match[2]); }
+  }
+
+  // Written numbers commonly found in European manufacturer text and Slovak/Czech copy.
+  const words = {
+    two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+    dva: 2, dve: 2, tri: 3, styri: 4, pat: 5, sest: 6, sedem: 7, osem: 8, devat: 9
+  };
+  const seatWords = "(?:seats?|seater|passengers?|persons?|people|miest(?:ny|ne|na)?|sedad(?:iel|la)?|osob)";
+  for (const [word, number] of Object.entries(words)) {
+    const before = new RegExp(`\\b${word}\\s*${seatWords}\\b`, "i");
+    const after = new RegExp(`\\b(?:seats?|seating capacity|passengers?|persons?|people|sedadiel|miest)\\s*(?:of|for|up to|az|pre)?\\s*${word}\\b`, "i");
+    if (before.test(text) || after.test(text)) add(number);
+  }
+
+  // A clearly expressed 5+2 layout means seven passenger seats in total.
+  if (/\b5\s*(?:\+|plus)\s*2\s*(?:seat|seating|passenger|sedad|miest)?/i.test(raw) ||
+      /\b5\s*plus\s*2\s*(?:seat|seating|passenger|sedad|miest)?\b/i.test(text)) add(7);
+
+  return counts;
+}
+
 function verifySeats(value, evidence) {
   const number = parseNumeric(value);
-  if (!Number.isInteger(number) || number < 1 || number > 9 || !evidence) return false;
-  return new RegExp(`\\b${number}\\s*(?:seats?|seater|passengers?|miest(?:a|ami)?|sedadiel)\\b`, "i").test(evidence) ||
-    new RegExp(`(?:seats?|seating|miest|sedadiel)[^\\n]{0,50}\\b${number}\\b`, "i").test(evidence);
+  if (!Number.isInteger(number) || number < 2 || number > 9 || !evidence) return false;
+  return extractSeatCountsFromEvidence(evidence).has(number);
+}
+
+function verifiedSeatCounts(brand, sources) {
+  const possible = new Set();
+  for (const source of sources || []) {
+    for (const count of extractSeatCountsFromEvidence(textOfSource(source))) possible.add(count);
+  }
+  return [...possible]
+    .filter(count => hasCorroboratedTechnicalSupport(brand, sources, source =>
+      verifySeats(count, textOfSource(source))))
+    .sort((a, b) => a - b);
+}
+
+function resolveVerifiedSeatCount(brand, sources, rawValue, requiredMinimum = 0) {
+  const options = verifiedSeatCounts(brand, sources);
+  const rawCount = parseNumeric(rawValue);
+  const ordered = options
+    .filter(count => !requiredMinimum || count >= requiredMinimum)
+    .sort((a, b) => a - b);
+  const selected = Number.isInteger(rawCount) && options.includes(rawCount) && rawCount >= requiredMinimum
+    ? rawCount
+    : (ordered[0] ?? null);
+  return { selected, options };
 }
 
 function verifyPrice(value, evidence) {
@@ -2289,7 +2375,7 @@ function isCurrentTechnicalFactSource(brand, source, model) {
     if (isCurrentModelEvidence(brand, source, model)) return true;
     const currentYear = new Date().getUTCFullYear();
     const currentDated = new RegExp(`\\b(?:${currentYear - 1}|${currentYear}|${currentYear + 1})\\b`).test(raw);
-    const containsVehicleData = /(?:€|\bEUR\b|\bkW\b|\bPS\b|\bCV\b|\bhp\b|\bWLTP\b|\bseats?\b|\blit(?:re|er)s?\b|\bmm\b)/i.test(raw);
+    const containsVehicleData = /(?:€|\bEUR\b|\bkW\b|\bPS\b|\bCV\b|\bhp\b|\bWLTP\b|\bseats?\b|\bseating\b|\bpassengers?\b|\bnumberOfSeats\b|\bvehicleSeatingCapacity\b|\bsedad\w*\b|\bmiest\w*\b|\bosob\w*\b|\blit(?:re|er)s?\b|\bmm\b)/i.test(raw);
     return currentDated && containsVehicleData;
   }
 
@@ -2297,8 +2383,8 @@ function isCurrentTechnicalFactSource(brand, source, model) {
   // maintained allow-list in isTrustedVehicleSource(), for exact-model pages
   // with technical content. Each fact is separately corroborated by two hosts.
   if (!isTrustedVehicleSource(brand, source)) return false;
-  const technicalTitle = /(?:technical|specification|dimensions|wltp|engine|power|performance|boot|trunk|data sheet|vehicle data|technical data)/i.test(raw);
-  const technicalSignal = /(?:\bkW\b|\bhp\b|\bPS\b|\bCV\b|\bWLTP\b|\bmm\b|\blit(?:re|er)s?\b|\bseats?\b|\bAWD\b|\bFWD\b|\bRWD\b)/i.test(raw);
+  const technicalTitle = /(?:technical|specification|dimensions|wltp|engine|power|performance|boot|trunk|data sheet|vehicle data|technical data|seating|seat|passenger|capacity|sedad|miest|technick[eé] udaj|technick[eé] paramet)/i.test(raw);
+  const technicalSignal = /(?:\bkW\b|\bhp\b|\bPS\b|\bCV\b|\bWLTP\b|\bmm\b|\blit(?:re|er)s?\b|\bseats?\b|\bseating\b|\bpassengers?\b|\bpersons?\b|\bpeople\b|\bnumberOfSeats\b|\bvehicleSeatingCapacity\b|\bseatingCapacity\b|\bsedad\w*\b|\bmiest\w*\b|\bosob\w*\b|\bAWD\b|\bFWD\b|\bRWD\b)/i.test(raw);
   return technicalTitle && technicalSignal;
 }
 
@@ -2318,7 +2404,7 @@ function textOfSource(source) {
   return `${source?.title || ""}\n${source?.snippet || ""}\n${source?.url || ""}`;
 }
 
-function normalizeCar(rawValue, candidate, sources) {
+function normalizeCar(rawValue, candidate, sources, filters = {}) {
   const raw = rawValue && typeof rawValue === "object" && !Array.isArray(rawValue) ? rawValue : {};
   const identity = {
     brand: candidate.brand,
@@ -2376,8 +2462,8 @@ function normalizeCar(rawValue, candidate, sources) {
   const officialPriceEvidence = officialPriceEvidenceSources.map(textOfSource).join("\n\n");
   const price = verifyPrice(rawPrice, officialPriceEvidence) ? rawPrice : "Cena neoverená";
 
-  const seats = hasCorroboratedTechnicalSupport(identity.brand, technicalEvidenceSources,
-    source => verifySeats(raw.seats, textOfSource(source))) ? Number(raw.seats) : null;
+  const seatResolution = resolveVerifiedSeatCount(identity.brand, technicalEvidenceSources, raw.seats, Number(filters.seats) || 0);
+  const seats = seatResolution.selected;
   const trunkRaw = raw.trunkLiters ?? raw.trunk ?? raw.bootSpace;
   const trunkLiters = hasCorroboratedTechnicalSupport(identity.brand, technicalEvidenceSources,
     source => verifyUnitNumber(trunkRaw, textOfSource(source), "(?:l|litres?|liters?|litrov|litre)\\b", 0.03, 2))
@@ -2444,6 +2530,7 @@ function normalizeCar(rawValue, candidate, sources) {
     engine: textField(raw.engine),
     consumptionWltp,
     seats,
+    verifiedSeatOptions: seatResolution.options,
     trunkLiters,
     drivetrain: textField(raw.drivetrain || raw.drive),
     fuel: textField(raw.fuel),
@@ -2749,7 +2836,7 @@ async function buildCars(input, state) {
         {
           maxOutputTokens: 1400,
           schema: CANDIDATE_SCHEMA,
-          schemaName: `carmatch_candidates_v55_${attempt + 1}`,
+          schemaName: `carmatch_candidates_v58_${attempt + 1}`,
           state
         }
       );
@@ -2837,13 +2924,30 @@ async function buildCars(input, state) {
         const key = normalized(`${candidate.brand} ${candidate.model}`);
 
         if (hasCurrentSlovakEvidence(candidate, rows)) {
+          const candidateTechnicalSources = rows
+            .filter(source => isTrustedVehicleSource(candidate.brand, source))
+            .filter(source => isCurrentTechnicalFactSource(candidate.brand, source, candidate.model));
+          const candidateSeats = input.filters.seats
+            ? verifiedSeatCounts(candidate.brand, candidateTechnicalSources)
+            : [];
+          if (input.filters.seats && !candidateSeats.some(count => count >= input.filters.seats)) {
+            addRejected(candidate, "requested_seat_capacity_not_verified");
+            console.info("CARMATCH AI: candidate failed seating filter", {
+              car: `${candidate.brand} ${candidate.model}`,
+              requestedMinimum: input.filters.seats,
+              verifiedSeatOptions: candidateSeats,
+              technicalSources: candidateTechnicalSources.length
+            });
+            continue;
+          }
           if (!verifiedByKey.has(key) && verifiedByKey.size < 3) {
             verifiedByKey.set(key, { candidate, sources: rows });
             console.info("CARMATCH AI: candidate retained as verified", {
               car: `${candidate.brand} ${candidate.model}`,
               verifiedCount: verifiedByKey.size,
               currentOfferSources: rows.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model)).length,
-              liveOfficialPages: rows.filter(source => source.liveVerified).length
+              liveOfficialPages: rows.filter(source => source.liveVerified).length,
+              verifiedSeatOptions: candidateSeats
             });
           }
         } else {
@@ -2877,10 +2981,13 @@ async function buildCars(input, state) {
 
   const verifiedEntries = [...verifiedByKey.values()].slice(0, 3);
   if (verifiedEntries.length !== 3) {
+    const filterSpecificMessage = input.filters.seats
+      ? ` s aspoň ${input.filters.seats} potvrdenými sedadlami`
+      : "";
     throw new HttpError(
-      `Nepodarilo sa overiť tri rôzne vozidlá pre slovenský trh. Spoľahlivo overené sú ${verifiedEntries.length} z 3; aplikácia radšej nezobrazí neoverené modely.`,
+      `Nepodarilo sa overiť tri rôzne vozidlá pre slovenský trh${filterSpecificMessage}. Spoľahlivo overené sú ${verifiedEntries.length} z 3; aplikácia radšej nezobrazí modely, pri ktorých sa požiadavky nepodarilo potvrdiť.`,
       502,
-      "CURRENT_EU_MODELS_NOT_VERIFIED",
+      input.filters.seats ? "FILTER_CANDIDATES_NOT_FOUND" : "CURRENT_EU_MODELS_NOT_VERIFIED",
       {
         attempts: MAX_CANDIDATE_ATTEMPTS,
         attemptsUsed,
@@ -2926,7 +3033,7 @@ async function buildCars(input, state) {
   const finalResult = await generateAI(finalPrompt, {
     maxOutputTokens: 2200,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v57",
+    schemaName: "carmatch_vehicle_results_v58",
     state
   });
 
@@ -2939,7 +3046,7 @@ async function buildCars(input, state) {
   const cars = rawSlots.map((raw, index) => {
     const candidate = candidates[index];
     const allowedSources = assignedModelSources[index];
-    return normalizeCar(raw, candidate, allowedSources);
+    return normalizeCar(raw, candidate, allowedSources, input.filters);
   });
 
   if (new Set(cars.map(car => normalized(`${car.brand} ${car.model}`))).size !== 3) {
@@ -2962,6 +3069,9 @@ async function buildCars(input, state) {
     drivetrainVerified: car.drivetrain !== "Neoverené",
     trunkVerified: car.trunkLiters !== null,
     seatsVerified: car.seats !== null,
+    seats: car.seats,
+    verifiedSeatOptions: car.verifiedSeatOptions,
+    requestedMinimumSeats: input.filters.seats || null,
     consumptionVerified: car.consumptionWltp !== "Neoverené",
     fuelVerified: car.fuel !== "Neoverené",
     transmissionVerified: car.transmission !== "Neoverené",
@@ -3002,7 +3112,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v57",
+    backendVersion: "v58",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -3044,12 +3154,12 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v57",
+      backendVersion: "v58",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v57 backend error:", {
+    console.error("CARMATCH AI v58 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
