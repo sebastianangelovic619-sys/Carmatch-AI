@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v52
+   CARMATCH AI — BACKEND v53
    Kompatibilita: frontend app.js v21
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -17,6 +17,17 @@
      technické rešerše sa spustia až po potvrdení aktuálnej ponuky.
    - Pri neúspešnom overení sa zachová prísna ochrana proti zobrazovaniu
      neaktuálnych modelov; chyba obsahuje aj zoznam nepreverených kandidátov.
+
+   ZMENY v53:
+   - Opravené predčasné ukončenie výberu: v52 končilo po 10 kandidátoch,
+     hoci v zásobníku zostávali ďalšie nepreverené alternatívy.
+   - Rozpočet preverenia kandidátov zvýšený z 10 na 24 (tri celé dávky) a
+     maximálny počet výberových cyklov zo 4 na 12; čakajúca fronta sa spracuje.
+   - Zachované prísne pravidlá dôkazu aktuálnej slovenskej ponuky; žiadne
+     neoverené vozidlo sa nepridá iba na dosiahnutie počtu troch.
+   - Cielené vyhľadávanie slovenskej ponuky používa rýchly štandardný režim;
+     rozšírené Tavily zostáva pre širšie európske katalógové vyhľadávanie.
+   - Rozšírená diagnostika o zostávajúci rozpočet, pokusy a nepreverenú frontu.
 
    ZMENY v52:
    - Tavily advanced search už nesťahuje celé raw_content pri každom výsledku;
@@ -123,9 +134,11 @@ const AI_TIMEOUT_MS = 18000;
 const OPENROUTER_TIMEOUT_MS = 6500;
 const OFFICIAL_PAGE_TIMEOUT_MS = 12000;
 const OFFICIAL_PAGE_CHECK_CONCURRENCY = 3;
-const MAX_CANDIDATE_ATTEMPTS = 4;
+// Do not stop while a usable replacement candidate is still waiting in the queue.
+// A single request may need to reject several discontinued or non-Slovak models.
+const MAX_CANDIDATE_ATTEMPTS = 12;
 const CANDIDATE_BATCH_SIZE = 8;
-const MAX_CANDIDATE_RESEARCH = 10;
+const MAX_CANDIDATE_RESEARCH = 24;
 const MAX_CANDIDATE_RESEARCH_PER_ATTEMPT = 4;
 const MAX_OFFICIAL_PAGE_BYTES = 1_300_000;
 
@@ -1020,7 +1033,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v52";
+  const schemaName = options.schemaName || "carmatch_response_v53";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -1400,7 +1413,10 @@ function modelResearchQueries(candidate) {
     },
     {
       type: "official-country-offer",
-      deep: true,
+      // This query is already narrowly scoped to official Slovak domains.
+      // Use standard search (Serper first, Tavily only when results are sparse)
+      // to avoid spending Advanced-search latency on every rejected candidate.
+      deep: false,
       query: countryOfferQuery
     },
     {
@@ -2297,6 +2313,7 @@ async function buildCars(input, state) {
   const verifiedByKey = new Map();
   const candidateQueue = [];
   let researchedCandidateCount = 0;
+  let attemptsUsed = 0;
 
   const addRejected = (candidate, reason = "unverified") => {
     const label = `${candidate.brand} ${candidate.model}`.trim();
@@ -2311,6 +2328,7 @@ async function buildCars(input, state) {
 
   for (let attempt = 0; attempt < MAX_CANDIDATE_ATTEMPTS; attempt++) {
     if (verifiedByKey.size >= 3 || researchedCandidateCount >= MAX_CANDIDATE_RESEARCH) break;
+    attemptsUsed = attempt + 1;
 
     const needed = 3 - verifiedByKey.size;
     const desiredQueueSize = Math.min(CANDIDATE_BATCH_SIZE, needed + 1);
@@ -2325,7 +2343,7 @@ async function buildCars(input, state) {
         {
           maxOutputTokens: 1400,
           schema: CANDIDATE_SCHEMA,
-          schemaName: `carmatch_candidates_v52_${attempt + 1}`
+          schemaName: `carmatch_candidates_v53_${attempt + 1}`
         }
       );
 
@@ -2438,6 +2456,9 @@ async function buildCars(input, state) {
       rejectedCount: rejected.length,
       queuedCount: candidateQueue.length,
       researchedCandidateCount,
+      researchBudget: MAX_CANDIDATE_RESEARCH,
+      remainingResearchBudget: Math.max(0, MAX_CANDIDATE_RESEARCH - researchedCandidateCount),
+      attemptsRemaining: Math.max(0, MAX_CANDIDATE_ATTEMPTS - (attempt + 1)),
       remainingSlots: Math.max(0, 3 - verifiedByKey.size)
     });
   }
@@ -2450,10 +2471,13 @@ async function buildCars(input, state) {
       "CURRENT_EU_MODELS_NOT_VERIFIED",
       {
         attempts: MAX_CANDIDATE_ATTEMPTS,
+        attemptsUsed,
         researchedCandidates: researchedCandidateCount,
         researchBudget: MAX_CANDIDATE_RESEARCH,
+        remainingResearchBudget: Math.max(0, MAX_CANDIDATE_RESEARCH - researchedCandidateCount),
         verifiedCandidates: verifiedEntries.map(item => `${item.candidate.brand} ${item.candidate.model}`),
         rejectedCandidates: rejected,
+        unresearchedCandidateCount: candidateQueue.length,
         unresearchedCandidates: candidateQueue.map(item => `${item.brand} ${item.model}`),
         searchProviderFailures: searchFailureSummary(state),
         disabledProviders: { ...state.disabled },
@@ -2483,7 +2507,7 @@ async function buildCars(input, state) {
   const finalResult = await generateAI(detailedPrompt(input, candidates, assignedModelSources), {
     maxOutputTokens: 1700,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v52"
+    schemaName: "carmatch_vehicle_results_v53"
   });
 
   const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
@@ -2580,7 +2604,7 @@ export default async function handler(req, res) {
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v52 backend error:", {
+    console.error("CARMATCH AI v53 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
