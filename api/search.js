@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v60
+   CARMATCH AI — BACKEND v61
    Kompatibilita: frontend app.js v22
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -57,6 +57,31 @@
      sa nestrácali technické fakty uložené v štruktúrovaných dátach.
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
+
+   ZMENY v61:
+   - PS/hp konverzia na kW sa pri chýbajúcej priamej hodnote zaokrúhľuje
+     nadol na celé kW; 204 PS sa tak nesfalšuje na 150,0419 kW.
+   - Užšia kontrola výkonu zabraňuje zámene motorizácií a 2 kW tolerancii.
+   - Finálny výkon sa vracia podľa hodnoty, ktorú skutočne podporuje zdroj.
+   - Ceny sa extrahujú podľa kontextu základnej/cenníkovej/akciovej ceny;
+     zľavy, zvýhodnenia, splátky, leasing a akontácie sa ignorujú.
+   - Kandidát bez overiteľnej ceny sa pri zadanom rozpočte neprezentuje
+     ako vhodný. Diagnostika uvádza chýbajúce zdroje ceny a výkonu.
+   - Finálny AI výber musí použiť konkrétnu motorizáciu, ktorá spĺňa všetky
+     filtre naraz; pri prvom nesúlade sa vykoná jeden opravný AI pokus.
+   - Rozšírené diagnostické detaily finálnej kontroly filtrov.
+   - Rozpoznáva aj slovenské označenie výkonu „k“ v oficiálnych tabuľkách
+     a páry „kW (k)“ vrátane kompaktného zápisu „156 (213) kW (k)“.
+     Samostatný údaj v „k“ prevádza konzervatívne nadol na celé kW; priamy
+     údaj výrobcu v kW má vždy prednosť.
+   - Výkon zadaný v PS/hp možno bezpečne normalizovať na kW, ale výsledná
+     hodnota musí byť potvrdená aj v zdrojoch vybranej motorizácie.
+   - Pri kombinácii cena + výkon + sedadlá viaže finálne údaje na tú istú
+     potvrdenú motorizáciu; nepovoľuje miešanie údajov rôznych verzií.
+   - Sedadlá, kufor, spotreba, palivo, pohon a prevodovka sa overujú vo
+     vybranej motorizácii, nie naprieč celým modelovým radom.
+   - Opravný AI pokus dostane presný dôvod zlyhania a musí vrátiť konkrétnu
+     motorizáciu z dôkazov; neistá konfigurácia sa bezpečne odmietne.
 
    ZMENY v60:
    - Oficiálne aktuálne slovenské cenníky PDF môžu dokazovať technické
@@ -1216,7 +1241,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v60";
+  const schemaName = options.schemaName || "carmatch_response_v61";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -2120,7 +2145,7 @@ function detailedPrompt(input, candidates, sourceGroups) {
   }).join("\n\n==============================\n\n");
 
   const fields = Object.keys(FINAL_CAR_SCHEMA.properties).join(", ");
-  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Dôkladne vyplň každé pole, pre ktoré sa presná hodnota nachádza v priložených dôkazoch; nevynechaj ju len preto, že je ukrytá v technickom úryvku. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z oficiálneho slovenského zdroja pre slovenský trh a pre konkrétnu verziu; nikdy nepoužívaj cenu z Nemecka, Česka alebo inej krajiny ako slovenskú cenu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Pri sedadlách rozlišuj štandardnú a voliteľnú konfiguráciu; ak zdroj uvádza napríklad 5 alebo 7 miest, uveď najvyšší potvrdený počet iba ako dostupnú konfiguráciu a nevydávaj ho za štandard. Samotná zmienka o treťom rade bez uvedeného počtu miest nestačí. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. Ak zdroje uvádzajú viac motorov alebo variantov, nevyberaj ľubovoľný výkon ani spotrebu; uveď iba jednoznačne priraditeľný údaj alebo presne označený rozsah. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len ID zdrojov viditeľných v bloku príslušného auta. Neznáme bežné textové údaje označ Neoverené. Ak je textové pole URL (priceSource, configurator, officialUrl) a zdroj nie je potvrdený, vráť null. Neznáme čísla a generáciu/rok vráť ako null. Údržbu neodhaduj. Pros/cons daj najviac po dvoch krátkych bodoch a iba ak sú doložené, inak vráť prázdne polia. Reason a maintenance napíš stručne, najviac jednou vetou. Bez textu mimo JSON.`;
+  return `Si automobilový rešeršný asistent pre Slovensko. Vráť iba platný JSON objekt s presne tromi kľúčmi vehicle1, vehicle2, vehicle3. Každý kľúč musí obsahovať objekt s týmito povinnými poľami: ${fields}.\nDátum: ${new Date().toISOString().slice(0, 10)}\nPožiadavka: ${input.naturalLanguage || "Iba filtre"}\nFiltre: ${JSON.stringify(input.filters)}\n\nPevné poradie: vehicle1 = ${candidates[0].brand} ${candidates[0].model}; vehicle2 = ${candidates[1].brand} ${candidates[1].model}; vehicle3 = ${candidates[2].brand} ${candidates[2].model}. Identitu nesmieš meniť ani zamieňať.\n\nDÔKAZY:\n${evidence}\n\nPravidlá: používaj len fakty z bloku daného auta. Nevymýšľaj hodnoty. Pole engine vyplň presným označením konkrétnej motorizácie vrátane dôležitého rozlíšenia HEV/PHEV/e-POWER/TDI/TSI a konkrétneho výkonu v kW, ak je uvedený v dôkazoch (napr. „1.6 T-GDi PHEV 186 kW“); nepíš iba všeobecné „hybrid“ alebo „benzín“. Ak existuje viac motorizácií, vyber iba jednu konkrétnu verziu, ktorej výkon, cena, spotreba, palivo, pohon a prevodovka patria k sebe; nekombinuj cenu slabšieho motora s výkonom silnejšieho. Požadovaný minimálny výkon je ${input.filters.power || 0} kW a pri požiadavke striktne nad limit rovnaká hodnota nevyhovuje. Cenu použi iba z oficiálneho slovenského cenníka/konfigurátora; nezamieňaj zľavu, zvýhodnenie, akontáciu, splátku ani leasing za cenu auta. Pri rozpočte ${input.filters.budget || 0} EUR nesmie byť cena vyššia. Vybraná konfigurácia musí mať aspoň ${input.filters.seats || 0} potvrdených sedadiel. Dôkladne vyplň každé pole, pre ktoré sa presná hodnota nachádza v priložených dôkazoch; nevynechaj ju len preto, že je ukrytá v technickom úryvku. Generáciu uveď iba ak je priamo potvrdená pre aktuálnu verziu; inak null. Modelový rok uveď iba pri výslovnom označení model year/modelový rok; rok článku ani začiatok výroby nie sú modelový rok. Výkon uveď v kW; PS/CV/hp možno previesť matematicky, neodhaduj podľa názvu motora. Cena musí byť z oficiálneho slovenského zdroja pre slovenský trh a pre konkrétnu verziu; nikdy nepoužívaj cenu z Nemecka, Česka alebo inej krajiny ako slovenskú cenu. Spotreba musí byť WLTP. Kufor, rozmery a sedadlá musia patriť uvedenej karosérii/verzii. Pri sedadlách rozlišuj štandardnú a voliteľnú konfiguráciu; ak zdroj uvádza napríklad 5 alebo 7 miest, uveď najvyšší potvrdený počet iba ako dostupnú konfiguráciu a nevydávaj ho za štandard. Samotná zmienka o treťom rade bez uvedeného počtu miest nestačí. Rozlišuj FWD/RWD/AWD. Nezamieňaj motorizácie. Ak zdroje uvádzajú viac motorov alebo variantov, nevyberaj ľubovoľný výkon ani spotrebu; uveď iba jednoznačne priraditeľný údaj alebo presne označený rozsah. officialUrl, configurator a priceSource musia byť presné adresy výrobcu z poskytnutých zdrojov; priceSource iba ak je overená cena. sourceIds len ID zdrojov viditeľných v bloku príslušného auta. Neznáme bežné textové údaje označ Neoverené. Ak je textové pole URL (priceSource, configurator, officialUrl) a zdroj nie je potvrdený, vráť null. Neznáme čísla a generáciu/rok vráť ako null. Údržbu neodhaduj. Pros/cons daj najviac po dvoch krátkych bodoch a iba ak sú doložené, inak vráť prázdne polia. Reason a maintenance napíš stručne, najviac jednou vetou. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- FACT VALIDATION ---------------------------- */
@@ -2167,16 +2192,95 @@ function numberList(value) {
   return matches.map(parsePriceNumber).filter(number => number !== null);
 }
 
+function extractPowerKwValuesFromText(value) {
+  const raw = String(value || "");
+  const values = new Set();
+  const addKw = number => {
+    if (Number.isFinite(number) && number >= 20 && number <= 1000) {
+      values.add(Math.round(number * 100) / 100);
+    }
+  };
+  // Conversion from PS/hp is deliberately rounded down to avoid a false
+  // pass on a strict minimum-power filter when the source gives no kW figure.
+  const psToKw = number => Math.floor(number * 0.73549875 + 1e-9);
+  const hpToKw = number => Math.floor(number * 0.745699872 + 1e-9);
+  const slovakKToKw = number => Math.floor(number * 0.73549875 + 1e-9);
+
+  // 1) Manufacturer inline table form: "156 (213) kW (k)" means
+  //    156 kW / 213 metric horsepower. Preserve the first number.
+  for (const match of raw.matchAll(/\b(\d{2,3})\s*\(\s*\d{2,3}\s*\)\s*kW\s*\(\s*k\s*\)/gi)) {
+    addKw(Number(match[1]));
+  }
+
+  // 2) Explicit kW figures are authoritative. Avoid reading the number in
+  //    parentheses as kW when a compact "kW (k)" table is written inline.
+  for (const match of raw.matchAll(/(\d+(?:[.,]\d+)?)\s*kW\b/gi)) {
+    const before = raw.slice(Math.max(0, match.index - 16), match.index);
+    if (/\(\s*\d{2,3}\s*$/.test(before) && /\(\s*k\s*\)/i.test(raw.slice(match.index, match.index + 12))) continue;
+    addKw(Number(match[1].replace(",", ".")));
+  }
+
+  // 2) Manufacturer tables often use a header "Max. výkon motora, kW (k)"
+  //    and cells such as "120 (163)" / "156 (213)" without repeating kW.
+  const kwKHeader = /(?:max(?:im[aá]lny|imum)?\.?\s*)?(?:v[yý]kon(?:\s+motora)?|engine\s+power|power\s+output)[^\n|]{0,55}\bkW\s*\(\s*k\s*\)/i;
+  const headerMatch = kwKHeader.exec(raw);
+  if (headerMatch) {
+    const tail = raw.slice(headerMatch.index + headerMatch[0].length, headerMatch.index + headerMatch[0].length + 700);
+    for (const pair of tail.matchAll(/\b(\d{2,3})(?:[.,]\d+)?\s*\(\s*\d{2,3}\s*\)/g)) {
+      addKw(Number(pair[1]));
+    }
+  }
+
+  // 3) Slovak/Nissan tables may label horsepower as "výkon motora (k)".
+  //    The header is required: never treat an arbitrary trailing "k" as PS.
+  const slovakHorsepowerHeader = /(?:max(?:im[aá]lny|imum)?\.?\s*)?(?:v[yý]kon(?:\s+motora)?|engine\s+power|power\s+output)\s*\(\s*k\s*\)/i;
+  if (!values.size && slovakHorsepowerHeader.test(raw)) {
+    const rangePattern = /\b(\d{2,3})\s*(?:-|–|—|to)\s*(\d{2,3})\s*(?=(?:max(?:im[aá]lny)?\.?\s*)?(?:v[yý]kon(?:\s+motora)?|engine\s+power|power\s+output)\s*\(\s*k\s*\))/gi;
+    for (const match of raw.matchAll(rangePattern)) {
+      values.add(slovakKToKw(Number(match[1])));
+      values.add(slovakKToKw(Number(match[2])));
+    }
+    if (!values.size) {
+      const headerIndex = raw.search(slovakHorsepowerHeader);
+      const tail = raw.slice(headerIndex + raw.slice(headerIndex).match(slovakHorsepowerHeader)[0].length, headerIndex + 260);
+      for (const match of tail.matchAll(/\b(\d{2,3})\b/g)) {
+        const number = Number(match[1]);
+        if (number >= 25 && number <= 1500) values.add(slovakKToKw(number));
+      }
+    }
+  }
+
+  // 4) Explicit PS/CV/KS and hp/BHP values when kW is not separately declared.
+  if (!values.size) {
+    for (const match of raw.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:PS|CV|KS)\b/gi)) {
+      const number = Number(match[1].replace(",", "."));
+      if (number >= 25 && number <= 1500) values.add(psToKw(number));
+    }
+    for (const match of raw.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:hp|bhp)\b/gi)) {
+      const number = Number(match[1].replace(",", "."));
+      if (number >= 25 && number <= 1500) values.add(hpToKw(number));
+    }
+  }
+  return [...values].filter(number => number >= 20 && number <= 1000).sort((a, b) => a - b);
+}
+
+function resolveVerifiedPowerKw(value, sources) {
+  const proposedValues = extractPowerKwValuesFromText(value);
+  if (!proposedValues.length) return null;
+  const proposed = proposedValues[0];
+  const supported = [...new Set((sources || []).flatMap(source => extractPowerKwValuesFromText(textOfSource(source))))];
+  const closest = supported.map(number => ({ number, difference: Math.abs(number - proposed) }))
+    .filter(item => item.difference <= 0.51)
+    .sort((a, b) => a.difference - b.difference)[0];
+  return closest ? closest.number : null;
+}
+
 function verifyPower(value, evidence) {
-  const match = String(value || "").match(/(\d+(?:[.,]\d+)?)\s*kW\b/i);
-  if (!match || !evidence) return false;
-  const amount = Number(match[1].replace(",", "."));
-  const kw = [...evidence.matchAll(/(\d+(?:[.,]\d+)?)\s*kW\b/gi)].map(item => Number(item[1].replace(",", ".")));
-  const hp = [...evidence.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:hp|bhp)\b/gi)].map(item => Number(item[1].replace(",", ".")));
-  const ps = [...evidence.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:PS|CV|KS)\b/gi)].map(item => Number(item[1].replace(",", ".")));
-  return kw.some(number => approximatelyEqual(amount, number, 0.02, 2)) ||
-    hp.some(number => approximatelyEqual(amount * 1.341022, number, 0.03, 3)) ||
-    ps.some(number => approximatelyEqual(amount * 1.35962, number, 0.03, 3));
+  if (!evidence) return false;
+  const proposedValues = extractPowerKwValuesFromText(value);
+  if (!proposedValues.length) return false;
+  const evidenceValues = extractPowerKwValuesFromText(evidence);
+  return proposedValues.some(amount => evidenceValues.some(number => Math.abs(amount - number) <= 0.51));
 }
 
 function verifyUnitNumber(value, evidence, unitPattern, tolerance = 0.03, minimum = 1) {
@@ -2204,7 +2308,8 @@ function extractSeatCountsFromEvidence(value) {
     /\b(?:number of seats|numberofseats|vehicle seating capacity|vehicleseatingcapacity|seating capacity|seat capacity|seat count|seat_count|seats?|seating|passengers?|persons?|people|pocet sedadiel|pocet miest|sedadiel|sedadla|miest)\s*(?:(?:is|of|up to|at most|az|pre)\s*)?(\d)\b/g,
     /\b(?:numberOfSeats|vehicleSeatingCapacity|seatingCapacity|seat_count)\s*[\"']?\s*[:=]\s*[\"']?(\d)\b/gi,
     /\bseating for (\d)\b/g,
-    /\b(?:up to|for|pre|az)\s*(\d)\s*(?:passengers?|persons?|people|seats?|miest\w*|sedad\w*|osob\w*)\b/g
+    /\b(?:up to|for|pre|az)\s*(\d)\s*(?:passengers?|persons?|people|seats?|miest\w*|sedad\w*|osob\w*)\b/g,
+    /\b(\d)\s*(?:po[cč]et\s+sedadiel|po[cč]et\s+miest|number\s+of\s+seats|seating\s+capacity)\b/gi
   ];
   for (const pattern of digitPatterns) {
     for (const match of text.matchAll(pattern)) add(match[1]);
@@ -2244,11 +2349,17 @@ function extractSeatCountsFromEvidence(value) {
     if (before.test(text) || after.test(text)) add(number);
   }
 
-  // A clearly expressed 5+2 layout means seven passenger seats in total.
-  if (/\b5\s*(?:\+|plus)\s*2\s*(?:seat|seating|passenger|sedad|miest)?/i.test(raw) ||
-      /\b5\s*plus\s*2\s*(?:seat|seating|passenger|sedad|miest)?\b/i.test(text)) add(7);
+  // A clearly expressed 5+2 layout means seven passenger seats in total,
+  // not a separate 2-seat version.
+  const fivePlusTwo = /\b5\s*(?:\+|plus)\s*2\s*(?:seat|seating|passenger|sedad|miest)?/i.test(raw) ||
+    /\b5\s*plus\s*2\s*(?:seat|seating|passenger|sedad|miest)?\b/i.test(text);
+  if (fivePlusTwo) {
+    counts.delete(5);
+    counts.delete(2);
+    add(7);
+  }
 
-  return counts;
+  return new Set([...counts].sort((a, b) => a - b));
 }
 
 function verifySeats(value, evidence) {
@@ -2280,14 +2391,62 @@ function resolveVerifiedSeatCount(brand, sources, rawValue, requiredMinimum = 0)
   return { selected, options };
 }
 
+function extractOfficialPriceAmounts(value) {
+  const raw = String(value || "");
+  if (!raw || !/(?:€|\bEUR\b)/i.test(raw)) return [];
+  const numberPattern = String.raw`(?:\d{1,3}(?:[ \u00A0.,]\d{3})+(?:[,.]\d{1,2})?|\d{4,6}(?:[,.]\d{1,2})?)`;
+  const currencyPattern = new RegExp(String.raw`(?:€\s*|EUR\s*)(${numberPattern})|(${numberPattern})\s*(?:€|EUR)(?![A-Za-z])`, "gi");
+  const positivePattern = /(?:starting price|starting at|price from|price starts at|base price|list price|retail price|recommended retail|price\s*:|cena od|cena\s*:|cena vozidla|zakladna cena|cennikova cena|akciova cena|odporucana predajna cena|od\s*(?:€|eur))/i;
+  const negativePattern = /(?:zvyhodnenie|zlava|discount|saving|bonus|mesacna|spl(?:at|a)tka|installment|monthly|lease|leasing|deposit|akontacia|trade[ -]?in|vykup|financovanie|insurance|poistenie|service fee|registration fee|poplatok za registraciu|benefit|cashback|allowance|trade.?in bonus|monthly payment|from only|per month|per annum|ro[cč]n[aá] spl[aá]tka)/i;
+  const priceListContext = /(?:cennik|price list|prices and specifications|price and specification|cennik vozidiel)/i.test(normalized(raw.slice(0, 320)));
+  const amounts = new Set();
+  for (const match of raw.matchAll(currencyPattern)) {
+    const amount = parsePriceNumber(match[1] || match[2]);
+    if (amount === null || amount < 8000 || amount > 500000) continue;
+    const before = normalized(raw.slice(Math.max(0, match.index - 145), match.index));
+    const after = normalized(raw.slice(match.index + match[0].length, match.index + match[0].length + 55));
+    const positiveMatches = [...before.matchAll(new RegExp(positivePattern.source, "gi"))];
+    const lastPositive = positiveMatches.length ? positiveMatches[positiveMatches.length - 1].index : -1;
+    const negativeMatches = [...before.matchAll(new RegExp(negativePattern.source, "gi"))];
+    const lastNegative = negativeMatches.length ? negativeMatches[negativeMatches.length - 1].index : -1;
+    const closePositive = lastPositive >= 0 && before.length - lastPositive <= 125;
+    const positiveAfter = positivePattern.test(after.slice(0, 35));
+    if (lastNegative > lastPositive || (lastNegative >= 0 && before.length - lastNegative <= 65)) continue;
+    if (negativePattern.test(after.slice(0, 25)) && !closePositive && !positiveAfter) continue;
+    if (!closePositive && !positiveAfter && !priceListContext) continue;
+    amounts.add(amount);
+  }
+
+  // Price-list tables sometimes show EUR only in a column heading and omit the symbol in each cell.
+  const normalizedSource = normalized(raw);
+  const euroTableContext = priceListContext && /(?:\bEUR\b|\beuro\b|€|ceny.{0,30}eur|prices?.{0,30}eur)/i.test(raw);
+  if (euroTableContext) {
+    const rowLabel = /(?:zakladna cena|cennikova cena|akciova cena|cena od|starting price|base price|list price|price from)/gi;
+    const stopLabel = /(?:zvyhodnenie|zlava|discount|saving|bonus|mesacna|spl(?:at|a)tka|installment|monthly|lease|leasing|deposit|akontacia|trade[ -]?in|vykup|financovanie|benefit|cashback|allowance|monthly payment|zakladna cena|cennikova cena|akciova cena|cena od|starting price|base price|list price|price from)/gi;
+    const labels = [...normalizedSource.matchAll(rowLabel)];
+    for (let index = 0; index < labels.length; index++) {
+      const label = labels[index];
+      const start = label.index + label[0].length;
+      const nextPositive = labels[index + 1]?.index ?? normalizedSource.length;
+      stopLabel.lastIndex = start;
+      const nextStop = stopLabel.exec(normalizedSource);
+      const end = Math.min(nextPositive, nextStop && nextStop.index > start ? nextStop.index : normalizedSource.length, start + 650);
+      const rowText = normalizedSource.slice(start, end);
+      for (const numberMatch of rowText.matchAll(/(?:^|[^a-z])([0-9]{1,3}(?:[ \u00A0.,][0-9]{3})+(?:[,.][0-9]{1,2})?|[0-9]{4,6})(?![a-z])/gi)) {
+        const number = parsePriceNumber(numberMatch[1]);
+        if (number !== null && number >= 8000 && number <= 500000) amounts.add(number);
+      }
+    }
+  }
+  return [...amounts];
+}
+
 function verifyPrice(value, evidence) {
   if (!value || !evidence || !/(?:€|\bEUR\b)/i.test(String(value))) return false;
-  const wanted = numberList(value).filter(number => number >= 1000);
+  const wanted = numberList(value).filter(number => number >= 8000 && number <= 500000);
   if (!wanted.length) return false;
-  const regex = /(?:€\s*|EUR\s*)(\d[\d\s.,]{2,})|(\d[\d\s.,]{2,})\s*(?:€|EUR)(?![A-Za-z])/gi;
-  const found = [];
-  for (const match of evidence.matchAll(regex)) found.push(...numberList(match[1] || match[2]).filter(number => number >= 1000));
-  return wanted.some(number => found.some(item => approximatelyEqual(number, item, 0.03, 100)));
+  const found = extractOfficialPriceAmounts(evidence);
+  return wanted.some(number => found.some(item => approximatelyEqual(number, item, 0.01, 50)));
 }
 
 function verifyText(value, evidence, exactAll = true) {
@@ -2421,25 +2580,22 @@ function candidateEvidenceFeasibility(candidate, sources, filters) {
     isOfficialManufacturerSource(candidate.brand, source) &&
     isEuropeanManufacturerSource(candidate.brand, source) &&
     vehicleMatchesSource(candidate, source));
-  const evidence = relevant.map(textOfSource).join("\n");
-  const euroAmounts = [];
-  const euroPattern = /(?:€\s*|EUR\s*)(\d[\d\s.,]{2,})|(\d[\d\s.,]{2,})\s*(?:€|EUR)(?![A-Za-z])/gi;
-  for (const match of evidence.matchAll(euroPattern)) {
-    const amount = parsePriceNumber(match[1] || match[2]);
-    if (amount !== null && amount >= 8000 && amount <= 500000) euroAmounts.push(amount);
-  }
-  const powerKw = [
-    ...[...evidence.matchAll(/(\d+(?:[.,]\d+)?)\s*kW\b/gi)].map(match => Number(match[1].replace(",", "."))),
-    ...[...evidence.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:PS|CV|KS|hp|bhp)\b/gi)].map(match => Number(match[1].replace(",", ".")) / 1.35962)
-  ].filter(value => Number.isFinite(value) && value >= 20 && value <= 1000);
-  const minimumPrice = euroAmounts.length ? Math.min(...euroAmounts) : null;
-  const maximumPowerKw = powerKw.length ? Math.max(...powerKw) : null;
+  const priceValues = [...new Set(relevant.flatMap(source => extractOfficialPriceAmounts(textOfSource(source))))]
+    .sort((a, b) => a - b);
+  const powerValues = [...new Set(relevant.flatMap(source => extractPowerKwValuesFromText(textOfSource(source))))]
+    .sort((a, b) => a - b);
+  const minimumPrice = priceValues.length ? priceValues[0] : null;
+  const maximumPowerKw = powerValues.length ? powerValues[powerValues.length - 1] : null;
+  const priceNotVerified = Boolean(filters?.budget && minimumPrice === null);
   return {
     relevantOfficialSources: relevant.length,
+    officialPriceValuesEUR: priceValues.slice(0, 12),
     minimumOfficialPriceEUR: minimumPrice,
+    publishedPowerValuesKw: powerValues,
     maximumPublishedPowerKw: maximumPowerKw,
-    overBudget: Boolean(filters?.budget && minimumPrice !== null && minimumPrice > Number(filters.budget)),
-    belowPower: Boolean(filters?.power && maximumPowerKw !== null && maximumPowerKw < Number(filters.power))
+    priceNotVerified,
+    overBudget: Boolean(filters?.budget && (minimumPrice === null || minimumPrice > Number(filters.budget))),
+    belowPower: Boolean(filters?.power && (maximumPowerKw === null || maximumPowerKw < Number(filters.power)))
   };
 }
 
@@ -2466,7 +2622,10 @@ function isCurrentTechnicalFactSource(brand, source, model) {
     if (source.liveVerified === true && isProductPagePath(source.url, model)) return true;
     if (isCurrentModelEvidence(brand, source, model)) return true;
     const currentDated = new RegExp(`\\b(?:${currentYear - 1}|${currentYear}|${currentYear + 1})\\b`).test(raw);
-    const containsVehicleData = /(?:€|\bEUR\b|\bkW\b|\bPS\b|\bCV\b|\bhp\b|\bWLTP\b|\bseats?\b|\bseating\b|\bpassengers?\b|\bnumberOfSeats\b|\bvehicleSeatingCapacity\b|\bsedad\w*\b|\bmiest\w*\b|\bosob\w*\b|\blit(?:re|er)s?\b|\bmm\b)/i.test(raw);
+    const containsVehicleData = /(?:€|\bEUR\b|\bkW\b|\bPS\b|\bCV\b|\bhp\b|\(\s*k\s*\)|\bWLTP\b|\bseats?\b|\bseating\b|\bpassengers?\b|\bnumberOfSeats\b|\bvehicleSeatingCapacity\b|\bsedad\w*\b|\bmiest\w*\b|\bosob\w*\b|\blit(?:re|er)s?\b|\bmm\b)/i.test(raw);
+    const liveOfficialTechnicalPage = source.liveVerified === true && containsVehicleData &&
+      /(?:technical|specification|specs|powertrain|engine|performance|seating|seat capacity|dimensions|technical data|technick[eé] udaj|technick[eé] paramet|vykon|motoriz[aá]cia)/i.test(raw);
+    if (liveOfficialTechnicalPage) return true;
     return currentDated && containsVehicleData;
   }
 
@@ -2524,14 +2683,48 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
 
   const rawEngine = cleanString(raw.engine, 120);
   const rawTrim = cleanString(raw.trim, 120);
-  const potentialAnchors = [rawEngine, rawTrim].filter(value => value && normalized(value) !== "neoverene");
-  const variantAnchors = potentialAnchors.filter(anchor =>
-    hasCorroboratedTechnicalSupport(identity.brand, technicalEvidenceSources,
-      source => verifyText(anchor, textOfSource(source), true)));
-  // An unsupported trim/engine label must not suppress otherwise useful
-  // model-level technical facts. It is itself returned as unverified.
-  const variantSources = technicalEvidenceSources.filter(source =>
-    !variantAnchors.length || variantAnchors.every(anchor => verifyText(anchor, textOfSource(source), true)));
+  const variantEvidenceBase = [...new Map([...technicalEvidenceSources, ...marketEvidenceSources]
+    .filter(source => isTrustedVehicleSource(identity.brand, source))
+    .map(source => [source.url, source])).values()];
+  const engineAnchorVerified = Boolean(rawEngine && normalized(rawEngine) !== "neoverene" &&
+    hasCorroboratedTechnicalSupport(identity.brand, variantEvidenceBase,
+      source => verifyText(rawEngine, textOfSource(source), true)));
+  let trimAnchorVerified = Boolean(rawTrim && normalized(rawTrim) !== "neoverene" &&
+    hasCorroboratedTechnicalSupport(identity.brand, variantEvidenceBase,
+      source => verifyText(rawTrim, textOfSource(source), true)));
+  const variantAnchors = engineAnchorVerified ? [rawEngine] : (trimAnchorVerified ? [rawTrim] : []);
+  let variantSources = variantAnchors.length
+    ? variantEvidenceBase.filter(source => verifyText(variantAnchors[0], textOfSource(source), true))
+    : variantEvidenceBase;
+  // Apply the trim only where the same source explicitly ties it to the
+  // already selected engine. Never intersect unrelated evidence pages.
+  if (engineAnchorVerified && trimAnchorVerified) {
+    const sameEngineAndTrim = variantSources.filter(source => verifyText(rawTrim, textOfSource(source), true));
+    if (sameEngineAndTrim.length) variantSources = sameEngineAndTrim;
+    else trimAnchorVerified = false;
+  }
+  const strictVariantRequest = Boolean(Number(filters.budget) && Number(filters.power) && Number(filters.seats));
+  if (strictVariantRequest && !variantAnchors.length) {
+    throw new HttpError(
+      `${identity.name}: AI neoznačila konkrétnu motorizáciu, preto nemožno bezpečne spojiť cenu, výkon a počet sedadiel jednej verzie.`,
+      502,
+      "FILTER_VARIANT_NOT_VERIFIED",
+      { car: identity.name, engine: rawEngine || null, trim: rawTrim || null, technicalSources: technicalEvidenceSources.length }
+    );
+  }
+  const sourcePowerOptions = [...new Set(variantSources.flatMap(source =>
+    extractPowerKwValuesFromText(textOfSource(source))))].sort((a, b) => a - b);
+  const engineDeclaredPower = parsePowerKw(rawEngine);
+  const rawPowerNumber = resolveVerifiedPowerKw(raw.power, variantSources);
+  if (strictVariantRequest && sourcePowerOptions.length > 1 &&
+      !(engineDeclaredPower !== null && rawPowerNumber !== null && engineDeclaredPower === rawPowerNumber)) {
+    throw new HttpError(
+      `${identity.name}: zdroje uvádzajú viac výkonových verzií. AI musí uviesť presnú výbavu alebo motorizáciu vrátane výkonu, aby sa cena a sedadlá nepriradili inej verzii.`,
+      502,
+      "FILTER_VARIANT_NOT_VERIFIED",
+      { car: identity.name, engine: rawEngine || null, trim: rawTrim || null, publishedPowerOptionsKw: sourcePowerOptions, selectedPowerKw: rawPowerNumber }
+    );
+  }
   const variantEvidence = variantSources.map(textOfSource).join("\n\n");
 
   const supported = (value, sourcesToCheck, matcher) => {
@@ -2541,29 +2734,32 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
   };
 
   const rawPower = cleanString(raw.power, 90);
-  const power = supported(rawPower, variantSources, verifyPower);
+  const powerHasCorroboratedSupport = rawPower && hasCorroboratedTechnicalSupport(identity.brand, variantSources,
+    source => verifyPower(rawPower, textOfSource(source)));
+  const resolvedPowerKw = powerHasCorroboratedSupport ? resolveVerifiedPowerKw(rawPower, variantSources) : null;
+  const power = resolvedPowerKw === null ? "Neoverené" : `${Number(resolvedPowerKw.toFixed(2))} kW`;
 
   const rawPrice = cleanString(raw.price, 120);
-  const officialPriceEvidenceSources = carSources.filter(source =>
+  const officialPriceEvidenceSources = (variantAnchors.length ? variantSources : technicalEvidenceSources).filter(source =>
     isOfficialManufacturerSource(identity.brand, source) &&
     isEuropeanManufacturerSource(identity.brand, source) &&
     isSlovakManufacturerSource(identity.brand, source) &&
-    isCurrentTechnicalFactSource(identity.brand, source, identity.model) &&
-    (!variantAnchors.length || variantAnchors.every(anchor => verifyText(anchor, textOfSource(source), true))));
+    isCurrentTechnicalFactSource(identity.brand, source, identity.model));
   const officialPriceEvidence = officialPriceEvidenceSources.map(textOfSource).join("\n\n");
   const price = verifyPrice(rawPrice, officialPriceEvidence) ? rawPrice : "Cena neoverená";
 
-  const seatEvidenceSources = [...new Map([...technicalEvidenceSources, ...marketEvidenceSources]
+  const seatSourceBase = variantSources;
+  const seatEvidenceSources = [...new Map(seatSourceBase
     .filter(source => isTrustedVehicleSource(identity.brand, source))
     .map(source => [source.url, source])).values()];
   const seatResolution = resolveVerifiedSeatCount(identity.brand, seatEvidenceSources, raw.seats, Number(filters.seats) || 0);
   const seats = seatResolution.selected;
   const trunkRaw = raw.trunkLiters ?? raw.trunk ?? raw.bootSpace;
-  const trunkLiters = hasCorroboratedTechnicalSupport(identity.brand, technicalEvidenceSources,
+  const trunkLiters = hasCorroboratedTechnicalSupport(identity.brand, variantSources,
     source => verifyUnitNumber(trunkRaw, textOfSource(source), "(?:l|litres?|liters?|litrov|litre)\\b", 0.03, 2))
     ? parseNumeric(trunkRaw) : null;
   const lengthRaw = raw.lengthMm ?? raw.length;
-  const lengthMm = hasCorroboratedTechnicalSupport(identity.brand, technicalEvidenceSources,
+  const lengthMm = hasCorroboratedTechnicalSupport(identity.brand, variantSources,
     source => verifyUnitNumber(lengthRaw, textOfSource(source), "mm\\b", 0.015, 5))
     ? parseNumeric(lengthRaw) : null;
 
@@ -2579,7 +2775,7 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
     if (verified) consumptionWltp = consumptionRaw;
   }
 
-  const textField = (value, fallback = "Neoverené") => supported(value, technicalEvidenceSources,
+  const textField = (value, fallback = "Neoverené") => supported(value, variantSources,
     (candidateText, sourceText) => verifyText(candidateText, sourceText, true)) || fallback;
   const sourceIds = [...new Map([...marketEvidenceSources, ...technicalEvidenceSources]
     .filter(source => source?.id)
@@ -2592,7 +2788,7 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
   const officialUrl = verifyOfficialUrl(raw.officialUrl, sourceIds, carSources, identity.brand);
   const supportedList = value => Array.isArray(value)
     ? value.slice(0, 4).map(item => cleanString(item, 150)).filter(item => item &&
-      hasCorroboratedTechnicalSupport(identity.brand, technicalEvidenceSources,
+      hasCorroboratedTechnicalSupport(identity.brand, variantSources,
         source => verifyText(item, textOfSource(source), true)))
     : [];
   const rawReason = cleanString(raw.reason, 650);
@@ -2626,6 +2822,7 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
     seats,
     verifiedSeatOptions: seatResolution.options,
     seatEvidenceSourceCount: seatEvidenceSources.length,
+    selectedVariantAnchor: variantAnchors[0] || null,
     trunkLiters,
     drivetrain: textField(raw.drivetrain || raw.drive),
     fuel: textField(raw.fuel),
@@ -2640,7 +2837,8 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
     sourceIds,
     technicalEvidenceSourceCount: technicalEvidenceSources.length,
     officialTechnicalSourceCount: technicalEvidenceSources.filter(source => isOfficialManufacturerSource(identity.brand, source)).length,
-    independentTechnicalHostCount: new Set(technicalEvidenceSources.filter(source => !isOfficialManufacturerSource(identity.brand, source)).map(sourceHost).filter(Boolean)).size
+    independentTechnicalHostCount: new Set(variantSources.filter(source => !isOfficialManufacturerSource(identity.brand, source)).map(sourceHost).filter(Boolean)).size,
+    selectedVariantSourceCount: variantSources.length
   };
 }
 
@@ -2655,7 +2853,13 @@ function validateFilters(cars, filters) {
       throw new HttpError(`${car.name}: požadovaný počet sedadiel sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
     }
     if (filters.power && (parsePowerKw(car.power) === null || parsePowerKw(car.power) < filters.power)) {
-      throw new HttpError(`${car.name}: požadovaný výkon sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
+      const verifiedPowerKw = parsePowerKw(car.power);
+      throw new HttpError(
+        `${car.name}: overený výkon ${verifiedPowerKw === null ? "nie je dostupný" : `${verifiedPowerKw} kW`} nespĺňa požiadavku ${filters.power} kW.`,
+        502,
+        "FILTER_NOT_VERIFIED",
+        { car: car.name, field: "power", verifiedPowerKw, requiredMinimumKw: filters.power }
+      );
     }
     if (filters.trunk && (car.trunkLiters === null || car.trunkLiters < filters.trunk)) {
       throw new HttpError(`${car.name}: požadovaný objem kufra sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
@@ -2668,7 +2872,12 @@ function validateFilters(cars, filters) {
     }
     if (filters.budget) {
       const amount = car.price === "Cena neoverená" ? null : parseNumeric(car.price);
-      if (amount === null || amount > filters.budget) throw new HttpError(`${car.name}: cenu sa nepodarilo potvrdiť v rámci zadaného rozpočtu.`, 502, "FILTER_NOT_VERIFIED");
+      if (amount === null || amount > filters.budget) throw new HttpError(
+        `${car.name}: ${amount === null ? "oficiálnu cenu konkrétnej verzie sa nepodarilo potvrdiť" : `overená cena ${amount.toLocaleString("sk-SK")} € prekračuje rozpočet ${filters.budget.toLocaleString("sk-SK")} €`}.`,
+        502,
+        "FILTER_NOT_VERIFIED",
+        { car: car.name, field: "price", verifiedPriceEUR: amount, maximumBudgetEUR: filters.budget }
+      );
     }
     if (filters.brandOrigin === "Germany" && !isGermanBrand(car.brand)) {
       throw new HttpError(`${car.name}: značka nespĺňa požiadavku na nemeckého výrobcu.`, 502, "FILTER_NOT_VERIFIED");
@@ -2971,7 +3180,7 @@ async function buildCars(input, state) {
         {
           maxOutputTokens: 1400,
           schema: CANDIDATE_SCHEMA,
-          schemaName: `carmatch_candidates_v60_${attempt + 1}`,
+          schemaName: `carmatch_candidates_v61_${attempt + 1}`,
           state
         }
       );
@@ -3079,7 +3288,12 @@ async function buildCars(input, state) {
             : [];
           const feasibility = candidateEvidenceFeasibility(candidate, rows, input.filters);
           if (feasibility.overBudget || feasibility.belowPower) {
-            addRejected(candidate, feasibility.overBudget ? "official_price_above_budget" : "published_power_below_minimum");
+            const rejectionReason = feasibility.priceNotVerified
+              ? "official_vehicle_price_not_verified"
+              : (feasibility.minimumOfficialPriceEUR !== null && feasibility.minimumOfficialPriceEUR > Number(input.filters.budget || Infinity)
+                ? "official_price_above_budget"
+                : "published_power_below_minimum_or_unverified");
+            addRejected(candidate, rejectionReason);
             console.info("CARMATCH AI: candidate failed price/power prefilter", {
               car: `${candidate.brand} ${candidate.model}`,
               filters: { budget: input.filters.budget || null, minimumPowerKw: input.filters.power || null },
@@ -3194,30 +3408,47 @@ async function buildCars(input, state) {
     sourcesPerCar: assignedModelSources.map(rows => Math.min(rows.length, MAX_FINAL_AI_SOURCES_PER_CAR)),
     maxOutputTokens: 2200
   });
-  const finalResult = await generateAI(finalPrompt, {
-    maxOutputTokens: 2200,
-    schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v60",
-    state
-  });
-
-  const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
-  if (rawSlots.some(item => !item || typeof item !== "object" || Array.isArray(item))) {
-    throw new HttpError("AI nevrátila všetky tri pevne priradené dátové bloky vozidiel.", 502, "INVALID_CAR_RESULTS");
+  let cars = null;
+  let finalValidationError = null;
+  for (let finalAttempt = 0; finalAttempt < 2; finalAttempt++) {
+    const correctionPrompt = finalAttempt === 0
+      ? finalPrompt
+      : `${finalPrompt}\n\nOPRAVNÝ POKUS: Predchádzajúca odpoveď neprešla kontrolou filtrov: ${cleanString(finalValidationError?.message, 500)}. Technické detaily chyby: ${JSON.stringify(finalValidationError?.details || {})}. Vráť opravené tri objekty. Pre každé auto vyber konkrétnu motorizáciu len vtedy, ak jej výkon a cena sú jasne doložené v jej vlastných zdrojoch a spĺňajú filtre. Nepouži model/konfiguráciu s výkonom pod ${input.filters.power || 0} kW. Nepouži cenu, ktorá je zľavou, splátkou alebo leasingom. Ak model nemá doloženú vhodnú verziu, nepodsúvaj mu slabšiu. Výsledok musí byť konzistentný a pravdivý.`;
+    const finalResult = await generateAI(correctionPrompt, {
+      maxOutputTokens: 2200,
+      schema: FINAL_SCHEMA,
+      schemaName: `carmatch_vehicle_results_v61_${finalAttempt + 1}`,
+      state
+    });
+    const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
+    if (rawSlots.some(item => !item || typeof item !== "object" || Array.isArray(item))) {
+      throw new HttpError("AI nevrátila všetky tri pevne priradené dátové bloky vozidiel.", 502, "INVALID_CAR_RESULTS");
+    }
+    try {
+      const attemptCars = rawSlots.map((raw, index) => normalizeCar(raw, candidates[index], assignedModelSources[index], input.filters));
+      if (new Set(attemptCars.map(car => normalized(`${car.brand} ${car.model}`))).size !== 3) {
+        throw new HttpError("Výsledok obsahuje duplicitné modely.", 502, "DUPLICATE_CARS");
+      }
+      validateFilters(attemptCars, input.filters);
+      cars = attemptCars;
+      finalValidationError = null;
+      break;
+    } catch (error) {
+      finalValidationError = error;
+      console.warn("CARMATCH AI: final result failed validation", {
+        attempt: finalAttempt + 1,
+        code: error?.code || "FINAL_VALIDATION_FAILED",
+        message: cleanString(error?.message, 420),
+        retryAvailable: finalAttempt === 0
+      });
+      if (finalAttempt === 1) throw error;
+    }
   }
-
-  // AI môže citovať iba zdroje z presne priradeného bloku vozidla.
-  const cars = rawSlots.map((raw, index) => {
-    const candidate = candidates[index];
-    const allowedSources = assignedModelSources[index];
-    return normalizeCar(raw, candidate, allowedSources, input.filters);
-  });
-
-  if (new Set(cars.map(car => normalized(`${car.brand} ${car.model}`))).size !== 3) {
-    throw new HttpError("Výsledok obsahuje duplicitné modely.", 502, "DUPLICATE_CARS");
+  if (!cars) {
+    throw new HttpError("AI nedokázala vytvoriť tri výsledky, ktoré súčasne spĺňajú všetky overiteľné filtre.", 502, "FINAL_FILTER_VALIDATION_FAILED", {
+      cause: cleanString(finalValidationError?.message, 500)
+    });
   }
-
-  validateFilters(cars, input.filters);
 
   console.info("CARMATCH AI: technical verification", cars.map(car => ({
     car: car.name,
@@ -3276,7 +3507,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v60",
+    backendVersion: "v61",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -3318,12 +3549,12 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v60",
+      backendVersion: "v61",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v60 backend error:", {
+    console.error("CARMATCH AI v61 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
