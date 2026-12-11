@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v58
+   CARMATCH AI — BACKEND v59
    Kompatibilita: frontend app.js v22
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -57,6 +57,18 @@
      sa nestrácali technické fakty uložené v štruktúrovaných dátach.
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
+
+   ZMENY v59:
+   - Pri požiadavke na 7+ miestne SUV sa najprv preverí prioritný zoznam
+     aktuálnych európskych modelov s reálnymi viacmiestnymi konfiguráciami.
+   - Prioritné modely nie sú automaticky schválené: stále musia prejsť
+     živým dôkazom slovenskej ponuky a overením sedadiel/technických filtrov.
+   - Prázdna alebo neplatná AI dávka kandidátov už nezruší existujúcu frontu;
+     backend dokončí preverenie čakajúcich náhrad a vráti zrozumiteľný dôvod,
+     ak nie je možné bezpečne overiť tri autá.
+   - Rozšírené rozpoznávanie alternatív 5/7, 5, 7 a „5 alebo 7 miest“.
+   - Diagnostika oddeľuje zlyhanie generovania kandidátov od nedostatku
+     overiteľných modelov na slovenskom trhu.
 
    ZMENY v58:
    - Robustné získavanie počtu sedadiel z číselných, textových, rozsahových
@@ -1189,7 +1201,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v58";
+  const schemaName = options.schemaName || "carmatch_response_v59";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -2179,6 +2191,16 @@ function extractSeatCountsFromEvidence(value) {
     for (const match of raw.matchAll(pattern)) { add(match[1]); add(match[2]); }
   }
 
+  // Manufacturer tables often compress available seat layouts into "5/7",
+  // "5, 7" or "5 or 7" after a heading such as "number of seats".
+  const optionPatterns = [
+    /(?:number of seats|numberofseats|vehicle seating capacity|vehicleseatingcapacity|seating capacity|seat capacity|seat options|po[cč]et miest na sedenie|po[cč]et sedadiel|po[cč]et miest|sedadiel|miest)[^\n]{0,55}?\b([2-9])\s*(?:\/|,|;|or|and|alebo|a)\s*([2-9])\b/gi,
+    /\b([2-9])\s*(?:\/|,|;|or|and|alebo|a)\s*([2-9])\s*(?:seats?|seater|passengers?|persons?|people|miest|sedadiel|osob)\b/gi
+  ];
+  for (const pattern of optionPatterns) {
+    for (const match of raw.matchAll(pattern)) { add(match[1]); add(match[2]); }
+  }
+
   // Written numbers commonly found in European manufacturer text and Slovak/Czech copy.
   const words = {
     two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
@@ -2793,6 +2815,38 @@ async function findPhotosForCar(car, state) {
   };
 }
 
+/* ----------------------- PRIORITY CANDIDATE HINTS ----------------------- */
+
+function priorityCandidateSeeds(input) {
+  const filters = input?.filters || {};
+  const requestedSeats = Number(filters.seats) || 0;
+  const requestText = normalized(`${input?.naturalLanguage || ""} ${filters.body || ""}`);
+  const asksSuv = /\b(?:suv|crossover|sport utility|terenne|terenne vozidlo)\b/.test(requestText);
+  if (requestedSeats < 7 || !asksSuv || filters.brandOrigin === "Germany") return [];
+
+  // These are search leads, not verified recommendations. Every entry still
+  // has to pass the same live Slovak-offer, current-model and seat-evidence
+  // gates as AI-generated candidates. The chosen powertrain/trim is checked
+  // later against the exact user filters and its own technical evidence.
+  const pool = [
+    { brand: "Hyundai", model: "Santa Fe" },
+    { brand: "Nissan", model: "X-Trail" },
+    { brand: "Mazda", model: "CX-80" },
+    { brand: "Peugeot", model: "5008" },
+    { brand: "Hyundai", model: "IONIQ 9" },
+    { brand: "Kia", model: "EV9" }
+  ];
+  const minimumPower = Number(filters.power) || 0;
+  if (minimumPower <= 150) {
+    pool.push(
+      { brand: "Volkswagen", model: "Tayron" },
+      { brand: "Škoda", model: "Kodiaq" }
+    );
+  }
+  if (minimumPower <= 142) pool.push({ brand: "Kia", model: "Sorento" });
+  return pool.filter(candidate => !filters.avoid || !brandIsAvoided(candidate.brand, filters.avoid));
+}
+
 /* ---------------------------- MAIN SEARCH ---------------------------- */
 
 async function buildCars(input, state) {
@@ -2806,6 +2860,21 @@ async function buildCars(input, state) {
   const candidateQueue = [];
   let researchedCandidateCount = 0;
   let attemptsUsed = 0;
+  const prioritySeeds = priorityCandidateSeeds(input);
+  for (const candidate of prioritySeeds) {
+    const key = normalized(`${candidate.brand} ${candidate.model}`);
+    if (candidateKeys.has(key)) continue;
+    candidateKeys.add(key);
+    candidateQueue.push(candidate);
+  }
+  if (prioritySeeds.length) {
+    console.info("CARMATCH AI: priority candidate pool", {
+      reason: "seven_or_more_seat_suv",
+      requestedSeats: input.filters.seats,
+      candidates: prioritySeeds.map(item => `${item.brand} ${item.model}`),
+      note: "Search leads only; all candidates require full live verification."
+    });
+  }
 
   const addRejected = (candidate, reason = "unverified") => {
     const label = `${candidate.brand} ${candidate.model}`.trim();
@@ -2836,17 +2905,24 @@ async function buildCars(input, state) {
         {
           maxOutputTokens: 1400,
           schema: CANDIDATE_SCHEMA,
-          schemaName: `carmatch_candidates_v58_${attempt + 1}`,
+          schemaName: `carmatch_candidates_v59_${attempt + 1}`,
           state
         }
       );
 
-      if (!Array.isArray(proposedResult?.cars) || proposedResult.cars.length === 0) {
-        throw new HttpError("AI nevrátila žiadnych kandidátov na vozidlá.", 502, "INVALID_CANDIDATES");
-      }
-
+      const generatedCars = Array.isArray(proposedResult?.cars) ? proposedResult.cars : [];
       const invalidNames = [];
-      const batch = proposedResult.cars.slice(0, CANDIDATE_BATCH_SIZE);
+      const batch = generatedCars.slice(0, CANDIDATE_BATCH_SIZE);
+      if (!batch.length) {
+        console.warn("CARMATCH AI: candidate generation returned an empty batch", {
+          attempt: attempt + 1,
+          queuedBackupCandidates: candidateQueue.map(item => `${item.brand} ${item.model}`),
+          verifiedCount: verifiedByKey.size,
+          rejectedCount: rejected.length,
+          action: candidateQueue.length ? "continue_with_queued_candidates" : "stop_with_insufficient_verified_candidates"
+        });
+        if (!candidateQueue.length) break;
+      }
       for (let index = 0; index < batch.length; index++) {
         const item = batch[index];
         const brand = canonicalizeBrand(item?.brand);
@@ -2888,7 +2964,7 @@ async function buildCars(input, state) {
       console.info("CARMATCH AI: candidate batch generated", {
         attempt: attempt + 1,
         requested: CANDIDATE_BATCH_SIZE,
-        returned: proposedResult.cars.length,
+        returned: generatedCars.length,
         newlyQueued: candidateQueue.length,
         queuedCandidates: candidateQueue.map(item => `${item.brand} ${item.model}`),
         rejectedNames: invalidNames
@@ -3033,7 +3109,7 @@ async function buildCars(input, state) {
   const finalResult = await generateAI(finalPrompt, {
     maxOutputTokens: 2200,
     schema: FINAL_SCHEMA,
-    schemaName: "carmatch_vehicle_results_v58",
+    schemaName: "carmatch_vehicle_results_v59",
     state
   });
 
@@ -3112,7 +3188,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v58",
+    backendVersion: "v59",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -3154,12 +3230,12 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v58",
+      backendVersion: "v59",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v58 backend error:", {
+    console.error("CARMATCH AI v59 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
