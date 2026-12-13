@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v65
+   CARMATCH AI — BACKEND v66
    Kompatibilita: frontend app.js v22
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -57,6 +57,15 @@
      sa nestrácali technické fakty uložené v štruktúrovaných dátach.
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
+
+   ZMENY v66:
+   - Prirodzený text zachováva desatinné hranice výkonu, napr. 150,01 kW.
+   - Výkon DC/AC nabíjania sa nepočíta ako výkon motora alebo systému.
+   - Predbežné overenie ceny/výkonu používa iba aktuálne technické zdroje
+     konkrétneho modelu; archívne alebo neaktuálne stránky nestačia.
+   - Opravené aj rozpoznanie Groq TPM limitu, aby sa nevynechával fallback.
+   - Zachované sú pôvodné kontroly slovenskej ponuky, ceny, sedadiel,
+     motorizácie, konfigurátora, fotografie a presne troch výsledkov.
 
    ZMENY v65:
    - Pri aktívnom rozpočte sa kandidát bez overenej oficiálnej slovenskej
@@ -436,6 +445,8 @@ function normalizeFilters(input) {
 function inferNaturalLanguageFilters(query) {
   const raw = cleanString(query, MAX_QUERY_LENGTH);
   const text = normalized(raw);
+  // Preserve decimal separators for power thresholds. normalized() removes punctuation.
+  const numericText = raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   const inferred = {};
 
   // Budget: understands common Slovak forms such as "do 70k", "max. 70 000 €"
@@ -468,10 +479,10 @@ function inferNaturalLanguageFilters(query) {
   if (/\bsuv\b/i.test(text)) inferred.body = "SUV";
 
   // "Nad X kW" is treated as strictly greater than X, not greater-or-equal.
-  const powerMatch = text.match(/\b(?:vykonom|vykon|power)\s*(?:(nad|aspon|min(?:imalne)?|od|viac ako|viac nez|>)\s*)?(\d+(?:[.,]\d+)?)\s*(?:kw|kilowatt|kilowatts)\b/);
+  const powerMatch = numericText.match(/\b(?:vykonom|vykon|power)\s*(?:(nad|aspon|min(?:imalne)?|od|viac ako|viac nez|>)\s*)?(\d+(?:[.,]\d+)?)\s*(?:kw|kilowatt|kilowatts)\b/);
   if (powerMatch) {
     const amount = parseNumeric(powerMatch[2]);
-    if (amount !== null && amount > 0) inferred.power = /^(?:nad|viac ako|viac nez|>)$/.test(powerMatch[1] || "") ? amount + 0.01 : amount;
+    if (amount !== null && amount > 0) inferred.power = /^(?:nad|viac ako|viac nez|>)$/.test(powerMatch[1] || "") ? Number((amount + 0.01).toFixed(2)) : amount;
   }
 
   if (/\b(?:nemeck[eé]\s+znack|german\s+brands?|made\s+in\s+germany)\b/i.test(raw) || text.includes("nemecke znacky")) {
@@ -842,484 +853,10 @@ async function serperSearch(query, type = "search", num = 8, state = null) {
   }
   return type === "images" ? (data.images || []) : (data.organic || []);
 }
-
-async function tavilySearch(query, options = {}, state = null) {
-  if (!TAVILY_API_KEY) return [];
-  const deep = options.deep === true;
-  const timeoutMs = boundedTimeout(state, deep ? TAVILY_DEEP_TIMEOUT_MS : TAVILY_BASIC_TIMEOUT_MS);
-
-  try {
-    const response = await fetchWithTimeout("https://api.tavily.com/search", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        api_key: TAVILY_API_KEY,
-        query,
-        search_depth: deep ? "advanced" : "basic",
-        topic: "general",
-        // Fewer high-relevance results are sufficient because Serper is
-        // queried in parallel and vehicle research uses multiple focused queries.
-        max_results: deep ? 5 : 6,
-        include_answer: false,
-        // Avoid fetching full page bodies for every candidate result. Tavily
-        // documents that raw-content extraction can increase response latency.
-        include_raw_content: false,
-        ...(deep ? { chunks_per_source: 2 } : {})
-      })
-    }, timeoutMs);
-
-    const data = await responseJson(response);
-    if (!response.ok) {
-      const error = new Error(cleanString(data?.message || `Tavily HTTP ${response.status}`, 400));
-      error.statusCode = response.status;
-      error.provider = "tavily";
-      error.code = `TAVILY_HTTP_${response.status}`;
-      throw error;
-    }
-
-    return (Array.isArray(data.results) ? data.results : []).map(item => ({
-      title: item.title,
-      link: item.url,
-      snippet: item.content,
-      raw_content: item.raw_content
-    }));
-  } catch (error) {
-    if (isTimeoutError(error)) {
-      error.name = "TimeoutError";
-      error.code = "TAVILY_TIMEOUT";
-      error.statusCode = 504;
-      error.provider = "tavily";
-      error.timeoutMs = timeoutMs;
-      error.timedOut = true;
-      error.message = `Tavily ${deep ? "advanced" : "basic"} search prekročil časový limit ${timeoutMs} ms.`;
-    }
-    throw error;
-  }
-}
-
-function normalizeSource(item) {
-  const url = safeHttpsUrl(item?.link || item?.url);
-  if (!url) return null;
-  const title = cleanString(item?.title || "Webový zdroj", 220);
-  const primary = cleanString(item?.snippet || item?.content || item?.description || "", MAX_SOURCE_SNIPPET);
-  const raw = cleanString(item?.raw_content || item?.rawContent || "", MAX_SOURCE_SNIPPET);
-  const snippet = cleanString(primary && raw && !raw.includes(primary) ? `${primary} ${raw}` : (primary || raw), MAX_SOURCE_SNIPPET);
-  return title || snippet ? { title, url, snippet, liveVerified: false, liveSaleEvidence: false, liveUnavailable: false } : null;
-}
-
-async function searchSources(query, state = createSearchState(), options = {}) {
-  let serperRows = [];
-  let tavilyRows = [];
-  let attempted = 0;
-  let succeeded = 0;
-
-  const runSerper = async () => {
-    if (!SERPER_API_KEY || state.disabled.serper || state.paused?.serper) return [];
-    attempted++;
-    try {
-      const rows = await serperSearch(query, "search", 8, state);
-      succeeded++;
-      return rows || [];
-    } catch (error) {
-      if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
-      recordSearchFailure(state, "serper", error);
-      console.warn("CARMATCH AI: Serper search failed", {
-        statusCode: Number(error?.statusCode) || null,
-        code: error?.code || null,
-        message: cleanString(error?.message, 250)
-      });
-      return [];
-    }
-  };
-
-  const runTavily = async () => {
-    if (!TAVILY_API_KEY || state.disabled.tavily || state.paused?.tavily) return [];
-
-    return withTavilySlot(state, async () => {
-      // A parallel request may have timed out while this one waited for a slot.
-      if (state.disabled.tavily || state.paused?.tavily) return [];
-      attempted++;
-      try {
-        const rows = await tavilySearch(query, options, state);
-        succeeded++;
-        return rows || [];
-      } catch (error) {
-        if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
-        recordSearchFailure(state, "tavily", error);
-        const timedOut = isTimeoutError(error);
-        const statusCode = Number(error?.statusCode) || (timedOut ? 504 : null);
-        // Tavily HTTP 432 is a repeated client-side rejection, not a transient
-        // search miss. Stop calling it for this request, but retry next request.
-        const pauseForRequest = timedOut || (statusCode >= 400 && statusCode < 500);
-        const firstPause = pauseForRequest && !state.paused.tavily;
-        if (pauseForRequest) state.paused.tavily = true;
-
-        const logData = {
-          statusCode,
-          code: error?.code || null,
-          deep: options.deep === true,
-          timedOut,
-          timeoutMs: Number(error?.timeoutMs) || (options.deep === true ? TAVILY_DEEP_TIMEOUT_MS : TAVILY_BASIC_TIMEOUT_MS),
-          pausedForThisRequest: state.paused.tavily === true,
-          message: cleanString(error?.message, 250)
-        };
-        if (firstPause) {
-          console.warn("CARMATCH AI: Tavily failed; pausing Tavily for the remainder of this request", logData);
-        } else if (!pauseForRequest) {
-          console.warn("CARMATCH AI: Tavily search failed", logData);
-        }
-        return [];
-      }
-    });
-  };
-
-  if (options.deep === true) {
-    [serperRows, tavilyRows] = await Promise.all([runSerper(), runTavily()]);
-  } else {
-    serperRows = await runSerper();
-    if (serperRows.length < 3) tavilyRows = await runTavily();
-  }
-
-  const serperUnavailable = !SERPER_API_KEY || state.disabled.serper || state.paused?.serper;
-  const tavilyUnavailable = !TAVILY_API_KEY || state.disabled.tavily || state.paused?.tavily;
-  const unavailable = serperUnavailable && tavilyUnavailable;
-  if (!succeeded && (attempted > 0 || unavailable)) {
-    throw new HttpError("Webové vyhľadávanie nie je momentálne dostupné. Skontroluj API kľúče Serper a Tavily vo Verceli.", 503, "WEB_SEARCH_UNAVAILABLE", {
-      attemptedProviders: attempted,
-      disabledProviders: { ...state.disabled },
-      pausedProviders: { ...(state.paused || {}) },
-      providerFailures: searchFailureSummary(state),
-      query: cleanString(query, 240)
-    });
-  }
-
-  const output = [];
-  const seen = new Set();
-  for (const raw of [...(serperRows || []), ...(tavilyRows || [])]) {
-    const source = normalizeSource(raw);
-    if (!source || seen.has(source.url)) continue;
-    seen.add(source.url);
-    output.push(source);
-    if (output.length >= 16) break;
-  }
-
-  console.info("CARMATCH AI: web source search", {
-    mode: options.deep === true ? "deep-combined" : "standard",
-    serper: serperRows.length,
-    tavily: tavilyRows.length,
-    tavilyPausedForRequest: state.paused?.tavily === true,
-    accepted: output.length
-  });
-  return output;
-}
-
-function assignSourceIds(sources, start = 1, max = MAX_SOURCES_PER_CAR) {
-  return (sources || []).slice(0, max).map((source, index) => ({
-    id: `S${start + index}`,
-    title: cleanString(source.title, 220),
-    url: safeHttpsUrl(source.url),
-    snippet: cleanString(source.snippet, MAX_SOURCE_SNIPPET),
-    liveVerified: source.liveVerified === true,
-    liveSaleEvidence: source.liveSaleEvidence === true,
-    liveUnavailable: source.liveUnavailable === true
-  }));
-}
-
-/* ---------------------------- AI SCHEMAS ---------------------------- */
-
-const CANDIDATE_SCHEMA = {
-  type: "object",
-  properties: {
-    cars: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: { brand: { type: "string" }, model: { type: "string" } },
-        required: ["brand", "model"],
-        additionalProperties: false
-      }
-    }
-  },
-  required: ["cars"],
-  additionalProperties: false
-};
-
-const FINAL_CAR_SCHEMA = {
-  type: "object",
-  properties: {
-    generation: { anyOf: [{ type: "string" }, { type: "null" }] },
-    modelYear: { anyOf: [{ type: "integer" }, { type: "null" }] },
-    trim: { anyOf: [{ type: "string" }, { type: "null" }] },
-    body: { anyOf: [{ type: "string" }, { type: "null" }] },
-    price: { anyOf: [{ type: "string" }, { type: "null" }] },
-    priceSource: { anyOf: [{ type: "string" }, { type: "null" }] },
-    power: { anyOf: [{ type: "string" }, { type: "null" }] },
-    engine: { anyOf: [{ type: "string" }, { type: "null" }] },
-    consumptionWltp: { anyOf: [{ type: "string" }, { type: "null" }] },
-    seats: { anyOf: [{ type: "integer" }, { type: "null" }] },
-    trunkLiters: { anyOf: [{ type: "number" }, { type: "null" }] },
-    drivetrain: { anyOf: [{ type: "string" }, { type: "null" }] },
-    fuel: { anyOf: [{ type: "string" }, { type: "null" }] },
-    transmission: { anyOf: [{ type: "string" }, { type: "null" }] },
-    lengthMm: { anyOf: [{ type: "integer" }, { type: "null" }] },
-    reason: { anyOf: [{ type: "string" }, { type: "null" }] },
-    pros: { type: "array", items: { anyOf: [{ type: "string" }, { type: "null" }] } },
-    cons: { type: "array", items: { anyOf: [{ type: "string" }, { type: "null" }] } },
-    maintenance: { anyOf: [{ type: "string" }, { type: "null" }] },
-    configurator: { anyOf: [{ type: "string" }, { type: "null" }] },
-    officialUrl: { anyOf: [{ type: "string" }, { type: "null" }] },
-    sourceIds: { type: "array", items: { anyOf: [{ type: "string" }, { type: "null" }] } }
-  },
-  required: [
-    "generation", "modelYear", "trim", "body", "price", "priceSource", "power", "engine",
-    "consumptionWltp", "seats", "trunkLiters", "drivetrain", "fuel", "transmission", "lengthMm",
-    "reason", "pros", "cons", "maintenance", "configurator", "officialUrl", "sourceIds"
-  ],
-  additionalProperties: false
-};
-
-const FINAL_SCHEMA = {
-  type: "object",
-  properties: {
-    vehicle1: FINAL_CAR_SCHEMA,
-    vehicle2: FINAL_CAR_SCHEMA,
-    vehicle3: FINAL_CAR_SCHEMA
-  },
-  required: ["vehicle1", "vehicle2", "vehicle3"],
-  additionalProperties: false
-};
-
-function extractJson(value) {
-  const raw = String(value || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-  try { return JSON.parse(raw); } catch (_) {}
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start >= 0 && end > start) return JSON.parse(raw.slice(start, end + 1));
-  throw new Error("AI nevrátila platný JSON.");
-}
-
-function isRateLimitError(error) {
-  return Number(error?.statusCode) === 429 || /rate.?limit|too many requests|tokens per minute|quota exceeded/i.test(String(error?.message || ""));
-}
-
-function shouldFallbackToJsonObject(statusCode, data) {
-  if (Number(statusCode) !== 400) return false;
-  const message = normalized(
-    `${data?.error?.message || data?.message || data?.error || ""} ${data?.error?.code || ""}`
-  );
-  return /failed to validate json|generated json does not match|schema validation|json schema|json_validate_failed|failed to generate json|response format.*not supported|structured output.*not supported|does not support.*schema/.test(message);
-}
-
-async function callChat(provider, apiKey, model, prompt, maxTokens, schema, schemaName, state = null) {
-  const endpoint = provider === "groq"
-    ? "https://api.groq.com/openai/v1/chat/completions"
-    : "https://openrouter.ai/api/v1/chat/completions";
-
-  const headers = {
-    Authorization: `Bearer ${apiKey}`,
-    "Content-Type": "application/json"
-  };
-  if (provider === "openrouter") {
-    headers["HTTP-Referer"] = "https://carmatchai.vercel.app";
-    headers["X-Title"] = "CARMATCH AI";
-  }
-
-  const baseMessages = [
-    {
-      role: "system",
-      content: "Si presný automobilový rešeršný asistent. Vráť iba jeden platný JSON objekt, bez Markdownu a bez textu pred alebo za JSON. Dodrž požadované názvy polí a typy. Neuvádzaj vymyslené fakty."
-    },
-    { role: "user", content: prompt }
-  ];
-
-  const request = async (responseFormat, mode = "normal") => {
-    const messages = mode === "plain"
-      ? [
-          {
-            role: "system",
-            content: "VÝSTUP MUSÍ BYŤ JEDEN PLATNÝ JSON OBJEKT. Nepíš vysvetlenie, analýzu, Markdown ani text mimo objektu. Začni znakom { a skonči znakom }."
-          },
-          ...baseMessages
-        ]
-      : baseMessages;
-
-    const body = {
-      model,
-      temperature: 0.1,
-      max_tokens: maxTokens,
-      messages
-    };
-
-    // GPT-OSS a Qwen na Groq podporujú reasoning_effort.
-    // Nízka úroveň je vhodná pre krátke extrakčné/JSON úlohy.
-    if (provider === "groq" && /(?:gpt-oss|qwen3\.8)/i.test(model)) {
-      body.reasoning_effort = "low";
-    }
-
-    // V treťom fallbacku response_format úplne vynecháme.
-    // Výstup sa aj tak parsuje a následne validuje aplikačnou logikou.
-    if (responseFormat) body.response_format = responseFormat;
-
-    let response;
-    try {
-      const providerTimeout = boundedTimeout(
-        state,
-        provider === "openrouter" ? OPENROUTER_TIMEOUT_MS : AI_TIMEOUT_MS
-      );
-      response = await fetchWithTimeout(
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body)
-        },
-        providerTimeout
-      );
-    } catch (error) {
-      if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
-      const wrapped = new Error(`AI poskytovateľ ${provider} neodpovedal: ${cleanString(error?.message, 250)}`);
-      wrapped.statusCode = 503;
-      wrapped.provider = provider;
-      wrapped.model = model;
-      wrapped.requestMode = mode;
-      throw wrapped;
-    }
-
-    const data = await responseJson(response);
-    if (!response.ok) {
-      const errorObject = data?.error && typeof data.error === "object" ? data.error : {};
-      const message = cleanString(
-        errorObject.message || data?.message || (typeof data?.error === "string" ? data.error : "") || `${provider} HTTP ${response.status}`,
-        700
-      );
-      const error = new Error(message);
-      error.statusCode = response.status;
-      error.provider = provider;
-      error.model = model;
-      error.requestMode = mode;
-      error.failedGeneration = cleanString(
-        errorObject.failed_generation || errorObject.failedGeneration || data?.failed_generation || data?.failedGeneration || "",
-        1200
-      );
-      error.rawError = cleanString(errorObject.code || data?.code || "", 120);
-      error.rawType = cleanString(errorObject.type || data?.type || "", 120);
-      error.rawParam = cleanString(errorObject.param || data?.param || "", 120);
-      throw error;
-    }
-
-    const choice = data?.choices?.[0];
-    const rawContent = choice?.message?.content;
-    const content = typeof rawContent === "string"
-      ? rawContent
-      : Array.isArray(rawContent)
-        ? rawContent.map(part => typeof part === "string" ? part : cleanString(part?.text || part?.content || "", 20000)).join("\n")
-        : "";
-
-    if (!content.trim()) {
-      const error = new Error(`${provider} vrátil prázdnu odpoveď.`);
-      error.statusCode = 502;
-      error.provider = provider;
-      error.model = model;
-      error.requestMode = mode;
-      error.finishReason = choice?.finish_reason || null;
-      error.usage = data?.usage || null;
-      throw error;
-    }
-
-    if (choice?.finish_reason === "length") {
-      const error = new Error(`${provider} skrátil odpoveď pred dokončením JSON.`);
-      error.statusCode = 502;
-      error.code = "AI_OUTPUT_TRUNCATED";
-      error.provider = provider;
-      error.model = model;
-      error.requestMode = mode;
-      error.finishReason = choice?.finish_reason || null;
-      error.usage = data?.usage || null;
-      throw error;
-    }
-
-    try {
-      return extractJson(content);
-    } catch (error) {
-      error.statusCode = 502;
-      error.code = "AI_INVALID_JSON";
-      error.provider = provider;
-      error.model = model;
-      error.requestMode = mode;
-      error.finishReason = choice?.finish_reason || null;
-      error.usage = data?.usage || null;
-      error.contentPreview = cleanString(content, 900);
-      throw error;
-    }
-  };
-
-  const structuredFormat = {
-    type: "json_schema",
-    json_schema: { name: schemaName, strict: true, schema }
-  };
-
-  try {
-    return await request(structuredFormat, "schema");
-  } catch (schemaError) {
-    if (!shouldFallbackToJsonObject(schemaError?.statusCode, {
-      error: { message: schemaError?.message, code: schemaError?.rawError }
-    })) {
-      throw schemaError;
-    }
-
-    console.warn("CARMATCH AI: structured JSON schema failed; trying JSON Object mode", {
-      provider,
-      model,
-      statusCode: Number(schemaError?.statusCode) || null,
-      code: schemaError?.rawError || null,
-      type: schemaError?.rawType || null,
-      message: cleanString(schemaError?.message, 300),
-      failedGenerationPreview: cleanString(schemaError?.failedGeneration, 350) || undefined
-    });
-
-    try {
-      return await request({ type: "json_object" }, "json_object");
-    } catch (jsonObjectError) {
-      // A rate limit is not a formatting problem. Do not spend another
-      // request on plain mode; let generateAI move to the next model.
-      if (isRateLimitError(jsonObjectError) ||
-          (Number(jsonObjectError?.statusCode) === 400 &&
-           /generated json does not match|json_validate_failed|jsonschema:/i.test(String(jsonObjectError?.message || "")))) {
-        // A provider-side schema rejection of its generated content is not a
-        // formatting-mode problem. Do not spend another full request on plain
-        // mode; let the next model/provider try instead.
-        jsonObjectError.previousJsonErrors = [cleanString(schemaError?.message, 240)];
-        throw jsonObjectError;
-      }
-
-      // Some providers reject JSON Object mode. One final plain request is
-      // allowed only for non-rate-limit format errors.
-      console.warn("CARMATCH AI: JSON Object mode failed; retrying without response_format", {
-        provider,
-        model,
-        statusCode: Number(jsonObjectError?.statusCode) || null,
-        code: jsonObjectError?.rawError || jsonObjectError?.code || null,
-        message: cleanString(jsonObjectError?.message, 300),
-        failedGenerationPreview: cleanString(jsonObjectError?.failedGeneration, 350) || undefined
-      });
-
-      try {
-        return await request(null, "plain");
-      } catch (plainError) {
-        plainError.previousJsonErrors = [
-          cleanString(schemaError?.message, 240),
-          cleanString(jsonObjectError?.message, 240)
-        ];
-        throw plainError;
-      }
-    }
-  }
-}
-
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
-  const schemaName = options.schemaName || "carmatch_response_v65";
+  const schemaName = options.schemaName || "carmatch_response_v66";
   const errors = [];
 
   if (GROQ_API_KEY) {
@@ -1354,7 +891,7 @@ async function generateAI(prompt, options = {}) {
           previousJsonErrors: error?.previousJsonErrors || undefined,
           message: cleanString(error?.message, 300)
         });
-        if (isRateLimitError(error) && /tokens per minute|TPM/i.test(String(error?.message || ""))) {
+        if (isRateLimitError(error) && /tokens per minute|\bTPM\b/i.test(String(error?.message || ""))) {
           groqTpmLimited = true;
         }
         if ([401, 403].includes(Number(error?.statusCode))) break;
@@ -2362,6 +1899,26 @@ function numberList(value) {
 function extractPowerKwValuesFromText(value) {
   const raw = String(value || "");
   const values = new Set();
+  const isChargingPowerContext = (match, source) => {
+    const start = match.index || 0;
+    const before = source.slice(Math.max(0, start - 180), start);
+    const after = source.slice(start + match[0].length, start + match[0].length + 45);
+    const labels = [
+      { pattern: /(?:dc|ac)\s*(?:fast\s*)?charging(?:\s+power)?/gi, kind: "charging" },
+      { pattern: /(?:charging|charger|nab[ií]jac[ií])\s*(?:power|rate|v[yý]kon)/gi, kind: "charging" },
+      { pattern: /(?:motor|engine|system|combined\s+system)\s*(?:power|output)|(?:v[yý]kon)\s+(?:motora|syst[eé]mu)/gi, kind: "motor" }
+    ];
+    let last = null;
+    for (const item of labels) {
+      for (const found of before.matchAll(item.pattern)) {
+        const pos = found.index || 0;
+        if (!last || pos > last.pos) last = { pos, kind: item.kind };
+      }
+    }
+    if (last?.kind === "charging") return true;
+    const immediateAfter = after.split(/[;.!?,\n]/, 1)[0] || "";
+    return /(?:dc|ac)\s*(?:fast\s*)?charging|charging\s*(?:power|rate)|nab[ií]jac[ií]\s*v[yý]kon/i.test(immediateAfter);
+  };
   const addKw = number => {
     if (Number.isFinite(number) && number >= 20 && number <= 1000) {
       values.add(Math.round(number * 100) / 100);
@@ -2382,6 +1939,7 @@ function extractPowerKwValuesFromText(value) {
   // 2) Explicit kW figures are authoritative. Avoid reading the number in
   //    parentheses as kW when a compact "kW (k)" table is written inline.
   for (const match of raw.matchAll(/(\d+(?:[.,]\d+)?)\s*kW\b/gi)) {
+    if (isChargingPowerContext(match, raw)) continue;
     const before = raw.slice(Math.max(0, match.index - 16), match.index);
     if (/\(\s*\d{2,3}\s*$/.test(before) && /\(\s*k\s*\)/i.test(raw.slice(match.index, match.index + 12))) continue;
     addKw(Number(match[1].replace(",", ".")));
@@ -2570,7 +2128,6 @@ function resolveVerifiedSeatCount(brand, sources, rawValue, requiredMinimum = 0)
     : (ordered[0] ?? null);
   return { selected, options };
 }
-
 function extractOfficialPriceAmounts(value) {
   const raw = String(value || "");
   if (!raw) return [];
@@ -2800,6 +2357,7 @@ function candidateEvidenceFeasibility(candidate, sources, filters) {
     isTrustedVehicleSource(candidate.brand, source) &&
     isOfficialManufacturerSource(candidate.brand, source) &&
     isEuropeanManufacturerSource(candidate.brand, source) &&
+    isCurrentTechnicalFactSource(candidate.brand, source, candidate.model) &&
     vehicleMatchesSource(candidate, source));
   const sourceFacts = relevant.map(source => {
     const text = textOfSource(source);
@@ -3467,7 +3025,7 @@ async function buildCars(input, state) {
         {
           maxOutputTokens: 1400,
           schema: CANDIDATE_SCHEMA,
-          schemaName: `carmatch_candidates_v65_${attempt + 1}`,
+          schemaName: `carmatch_candidates_v66_${attempt + 1}`,
           state
         }
       );
@@ -3734,7 +3292,7 @@ async function buildCars(input, state) {
     const finalResult = await generateAI(correctionPrompt, {
       maxOutputTokens: 1600,
       schema: FINAL_SCHEMA,
-      schemaName: `carmatch_vehicle_results_v65_${finalAttempt + 1}`,
+      schemaName: `carmatch_vehicle_results_v66_${finalAttempt + 1}`,
       state
     });
     const rawSlots = [finalResult?.vehicle1, finalResult?.vehicle2, finalResult?.vehicle3];
@@ -3828,7 +3386,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v65",
+    backendVersion: "v66",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -3870,12 +3428,12 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v65",
+      backendVersion: "v66",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v65 backend error:", {
+    console.error("CARMATCH AI v66 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
