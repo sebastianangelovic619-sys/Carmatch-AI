@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v67.1
+   CARMATCH AI — BACKEND v67.2
    Kompatibilita: frontend app.js v22
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -58,7 +58,7 @@
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
 
-   ZMENY v67.1:
+   ZMENY v67.2:
    - Presná číselná zhoda cien, rozmerov, spotreby a výkonu.
    - Zachovanie dôkazu o ponuke, filtre 4x2 a slovenské textové požiadavky.
    - Rozlíšenie nabíjania, modelových označení a chýb JSON.
@@ -538,7 +538,9 @@ function inferNaturalLanguageFilters(query) {
     }
   }
 
-  if (/\b(?:nemeck[eé]\s+znack|german\s+brands?|made\s+in\s+germany)\b/i.test(raw) || text.includes("nemecke znacky")) {
+  // Match singular and plural requests after removing Slovak diacritics.
+  const germanBrand = /\b(?:nemeck(?:a|u|ej|e|ych|ou) znac(?:ka|ku|ky|iek|kou)|german brands?|made in germany)\b/;
+  if (germanBrand.test(text) && !/\b(?:bez|okrem|nechcem|nie|vylucit) (?:iba )?(?:nemeck\w*|german)\b/.test(text)) {
     inferred.brandOrigin = "Germany";
   }
 
@@ -2521,6 +2523,4 @@ function extractPowerKwValuesFromText(value) {
       values.add(slovakKToKw(Number(match[2])));
     }
     if (!values.size) {
-      const headerIndex = raw.search(slovakHorsepowerHeader);
-      const tail = raw.slice(headerIndex + raw.slice(headerIndex).match(slovakHorsepowerHeader)[0].length, headerIndex + 260);
-      for (const match of tail.matchAll(/\b(\d{2,3}
+      const headerIndex = raw.search(slovakHorsepowerHe
