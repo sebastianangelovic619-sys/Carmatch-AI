@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v67.3
+   CARMATCH AI — BACKEND v67.4
    Kompatibilita: frontend app.js v23
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -57,6 +57,9 @@
      sa nestrácali technické fakty uložené v štruktúrovaných dátach.
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
+
+   ZMENY v67.4:
+   - Priorita nemeckých SUV, kontrola cenových tabuliek a obmedzenie timeoutov.
 
    ZMENY v67.3:
    - GET /api/search?health=1 overí načítanie modulu bez spotrebovania kvóty.
@@ -1904,7 +1907,7 @@ function candidatePrompt(
     ? `\nTieto modely už nevracaj: ${excluded.join("; ")}. Patria sem overené, zamietnuté aj už zaradené kandidáty.`
     : "";
 
-  return `Vyber presne ${batchSize} NOVÝCH, navzájom odlišných sériových automobilov pre slovenského zákazníka. Vráť iba platný JSON objekt v tvare {"cars":[{"brand":"značka","model":"oficiálny názov modelu"}]}. Pole cars musí obsahovať presne ${batchSize} položiek. V tomto zozname uvádzaj iba nové kandidáty; už overené vozidlá sa spravujú samostatne a nesmú sa opakovať.\nDátum: ${new Date().toISOString().slice(0, 10)}; aktuálny rok: ${year}.\nPožiadavka: ${input.naturalLanguage || "Používateľ zadal iba filtre."}\nFiltre: ${JSON.stringify(input.filters)}\n${input.filters.brandOrigin === "Germany" ? "Povinné obmedzenie: používaj iba nemecké automobilové značky (Audi, BMW, Mercedes-Benz, Volkswagen, Porsche, Opel, smart alebo MINI)." : ""}\nVšeobecné zdroje:\n${evidence || "Žiadne."}${excludedText}\n\nPravidlá výberu: vyber modely, ktoré majú aspoň jednu konkrétnu aktuálnu slovenskú konfiguráciu spĺňajúcu všetky filtre vrátane ceny, výkonu a sedadiel. Pri filtri počtu sedadiel over, že daný model/karoséria má požadovaný počet sedadiel; nesmieš ho iba dopísať do názvu. Pole model musí obsahovať iba oficiálny názov modelového radu, nie počet miest, výkon, objem motora, výbavu ani marketingový opis (napríklad nepíš „GLC 350 7-seat“, ale iba reálny oficiálny názov modelu). Ak si nie si istý počtom sedadiel, vyber iný model. Uprednostni nové autá, ktoré sa aktuálne dajú objednať na Slovensku a v Európe, nie bazárové alebo ukončené modely. Uprednostni značky a modely s aktívnou oficiálnou slovenskou stránkou výrobcu, konfigurátorom alebo aktuálnym slovenským cenníkom. Nepoužívaj čínske, americké ani iné regionálne verzie, ktoré sa nepredávajú v Európe (napríklad Volkswagen Atlas alebo ID.6). Nezamieňaj dlhý rázvor, odvodený model ani inú karosériu. Žiadne koncepty, prototypy ani pripravované generácie. Použi kanonický názov značky a presný obchodný názov modelového radu. Už overené, zamietnuté a zaradené kandidáty nikdy nevracaj. Ak nevieš, či sa model aktuálne predáva na Slovensku, uprednostni model s jasnejším oficiálnym dôkazom alebo vyber iný. Neuvádzaj technické údaje ani rok. Bez textu mimo JSON.`;
+  return `Vyber najviac ${batchSize} NOVÝCH, navzájom odlišných sériových automobilov pre slovenského zákazníka. Vráť iba platný JSON objekt v tvare {"cars":[{"brand":"značka","model":"oficiálny názov modelu"}]}. Vráť menej položiek alebo prázdne pole, ak nemáš dosť vhodných modelov. Pri 7 alebo viac miestach vynechaj päťmiestne modely bez tretieho radu. V tomto zozname uvádzaj iba nové kandidáty; už overené vozidlá sa spravujú samostatne a nesmú sa opakovať.\nDátum: ${new Date().toISOString().slice(0, 10)}; aktuálny rok: ${year}.\nPožiadavka: ${input.naturalLanguage || "Používateľ zadal iba filtre."}\nFiltre: ${JSON.stringify(input.filters)}\n${input.filters.brandOrigin === "Germany" ? "Povinné obmedzenie: používaj iba nemecké automobilové značky (Audi, BMW, Mercedes-Benz, Volkswagen, Porsche, Opel, smart alebo MINI)." : ""}\nVšeobecné zdroje:\n${evidence || "Žiadne."}${excludedText}\n\nPravidlá výberu: vyber modely, ktoré majú aspoň jednu konkrétnu aktuálnu slovenskú konfiguráciu spĺňajúcu všetky filtre vrátane ceny, výkonu a sedadiel. Pri filtri počtu sedadiel over, že daný model/karoséria má požadovaný počet sedadiel; nesmieš ho iba dopísať do názvu. Pole model musí obsahovať iba oficiálny názov modelového radu, nie počet miest, výkon, objem motora, výbavu ani marketingový opis (napríklad nepíš „GLC 350 7-seat“, ale iba reálny oficiálny názov modelu). Ak si nie si istý počtom sedadiel, vyber iný model. Uprednostni nové autá, ktoré sa aktuálne dajú objednať na Slovensku a v Európe, nie bazárové alebo ukončené modely. Uprednostni značky a modely s aktívnou oficiálnou slovenskou stránkou výrobcu, konfigurátorom alebo aktuálnym slovenským cenníkom. Nepoužívaj čínske, americké ani iné regionálne verzie, ktoré sa nepredávajú v Európe (napríklad Volkswagen Atlas alebo ID.6). Nezamieňaj dlhý rázvor, odvodený model ani inú karosériu. Žiadne koncepty, prototypy ani pripravované generácie. Použi kanonický názov značky a presný obchodný názov modelového radu. Už overené, zamietnuté a zaradené kandidáty nikdy nevracaj. Ak nevieš, či sa model aktuálne predáva na Slovensku, uprednostni model s jasnejším oficiálnym dôkazom alebo vyber iný. Neuvádzaj technické údaje ani rok. Bez textu mimo JSON.`;
 }
 
 /* ---------------------------- OFFICIAL PAGE LIVE CHECK ---------------------------- */
@@ -1990,11 +1993,18 @@ async function discardOfficialResponse(response) {
   try { response.cancelTimeout?.(); } catch (_) {}
   try { await response.body?.cancel(); } catch (_) {}
 }
+
 async function verifyOfficialPage(candidate, source, state = null) {
   const url = safeHttpsUrl(source?.url);
   if (!url || !isOfficialManufacturerSource(candidate.brand, source) || !isEuropeanManufacturerSource(candidate.brand, source)) return null;
   if (!vehicleMatchesSource(candidate, source) && !modelMatchesText(candidate.model, url)) return null;
 
+  const host = sourceHost(source);
+  const failures = state ? (state.hostTimeouts ??= new Map()) : new Map();
+  if ((failures.get(host) || 0) >= 3) {
+    (state.skippedHosts ??= new Set()).add(host);
+    return null;
+  }
   const firstPageTimeout = boundedTimeout(state, OFFICIAL_PAGE_TIMEOUT_MS);
   try {
     let response = await fetchWithTimeout(url, {
@@ -2024,6 +2034,7 @@ async function verifyOfficialPage(candidate, source, state = null) {
       await discardOfficialResponse(response);
       return null;
     }
+    failures.set(host, 0);
     const contentType = String(response.headers.get("content-type") || "").toLowerCase();
     if (contentType && !/(text\/html|application\/xhtml\+xml)/.test(contentType)) {
       await discardOfficialResponse(response);
@@ -2062,12 +2073,17 @@ async function verifyOfficialPage(candidate, source, state = null) {
       for (let count = 0; count < 8; count++) {
         const modelIndex = normalizedPage.indexOf(modelNorm, cursor);
         if (modelIndex < 0) break;
+        if (/[a-z0-9]/.test(normalizedPage.charAt(modelIndex - 1) + normalizedPage.charAt(modelIndex + modelNorm.length))) {
+          cursor = modelIndex + modelNorm.length;
+          count--;
+          continue;
+        }
         modelContexts.push(normalizedPage.slice(Math.max(0, modelIndex - 240), Math.min(normalizedPage.length, modelIndex + modelNorm.length + 900)));
         cursor = modelIndex + modelNorm.length;
       }
     }
     const commercialSignal = context =>
-      /\b(?:configure|configurator|konfigurator|cennik|price list|cena od|starting price|cenova ponuka|vyziadat cenovu ponuku|in stock|skladove vozidla|available to order|order now|request a quote|check availability)\b/i.test(context) ||
+      /\b(?:configure|configurator|konfigurator|konfigurovat|nakonfigurovat|objednat online|cennik|price list|cena od|starting price|cenova ponuka|vyziadat cenovu ponuku|in stock|skladove vozidla|available to order|order now|request a quote|check availability)\b/i.test(context) ||
       /\b(?:zobrazit|zobrazi[tť]|vyziadat|vyžiadať|cenov[uú] ponuku|viac o modeli|configure now)\b/i.test(context);
     const activeModelContext = modelContexts.find(commercialSignal) || "";
     const liveModelCardEvidence = Boolean(activeModelContext) && !isExplicitModelUnavailable(activeModelContext);
@@ -2096,6 +2112,7 @@ async function verifyOfficialPage(candidate, source, state = null) {
     };
   } catch (error) {
     if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
+    if (isTimeoutError(error)) failures.set(host, (failures.get(host) || 0) + 1);
     console.info("CARMATCH AI: official page could not be live-checked", {
       car: `${candidate.brand} ${candidate.model}`,
       host: sourceHost(source),
@@ -2676,13 +2693,14 @@ function resolveVerifiedSeatCount(brand, sources, rawValue, requiredMinimum = 0)
 }
 
 function extractOfficialPriceAmounts(value) {
-  const raw = String(value || "");
+  const raw = String(value || "")
+    .replace(/(?:filter|cenov[ée] rozp[äa]tie|cenov[ýy] rozsah|posuvn[ií]k)\s*[:|]?\s*(?:cena\s*)?(?:od\s*)?[\d .,\u00a0]+(?:€|EUR)?\s*(?:a[žz]|do|[-–]|cena do)\s*[\d .,\u00a0]+(?:€|EUR)?/gi, " | ");
   if (!raw) return [];
   // Search snippets/PDF text can place the useful engine and price rows later
   // in the extracted body. Scan a bounded but much larger section of the one
   // source document, retaining the source boundary so prices are not combined
   // across different URLs.
-  const normalizedHead = normalized(raw.slice(0, 10000));
+  const normalizedHead = raw.slice(0, 10000).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   const priceListContext = /(?:cennik|price list|prices and specifications|price and specification|cennik vozidiel|ceny verzii)/i.test(normalizedHead);
   const currencyContext = /(?:€|\bEUR\b|\beuro\b|ceny.{0,35}eur|prices?.{0,35}eur)/i.test(raw);
   if (!currencyContext && !priceListContext) return [];
@@ -2706,7 +2724,9 @@ function extractOfficialPriceAmounts(value) {
     const positiveAfter = positivePattern.test(after.slice(0, 45));
     if (lastNegative > lastPositive || (lastNegative >= 0 && before.length - lastNegative <= 80)) continue;
     if (negativePattern.test(after.slice(0, 35)) && !positiveAfter) continue;
-    if (!closePositive && !positiveAfter && !priceListContext) continue;
+    const nearby = before.split(" ").slice(-8).join(" ");
+    if (/(?:filter|posuvnik|cenove rozpatie|cenovy rozsah|cena do|min cena|max cena|najazd|kilometrov|zaruka|dojazd)\b/.test(nearby)) continue;
+    if (!closePositive && !positiveAfter && !(priceListContext && /\b(?:kw|tsi|tdi|tfsi|dsg|matic|quattro)\b/.test(nearby))) continue;
     amounts.add(amount);
   }
 
@@ -2725,11 +2745,13 @@ function extractOfficialPriceAmounts(value) {
       stopLabel.lastIndex = start;
       const nextStop = stopLabel.exec(normalizedHead);
       const end = Math.min(nextPositive, nextStop && nextStop.index > start ? nextStop.index : normalizedHead.length, start + 850);
+      // Preserve currency, units and punctuation. Never scan a whole filter
+      // or financing panel as though it were a single price cell.
       const rowText = normalizedHead.slice(start, end);
-      for (const numberMatch of rowText.matchAll(/(?:^|[^a-z])([0-9]{1,3}(?:[ \u00A0.,][0-9]{3})+(?:[,.][0-9]{1,2})?|[0-9]{4,6})(?![a-z])/gi)) {
-        const number = parsePriceNumber(numberMatch[1]);
-        if (number !== null && number >= 8000 && number <= 500000) amounts.add(number);
-      }
+      const cell = rowText.match(/^\s*[:=]?\s*(?:\(?eur\)?\s*)?((?:\d{1,3}(?:[ \u00a0.,]\d{3})+|\d{4,6})(?:[,.]\d{1,2})?)(?![\d.,])(?!\s*(?:km|mm|kg|kw|mesiac|rok|%|az\b|[-–]\s*\d))/i);
+      if (!cell || /(?:filter|rozpatie|rozsah|posuvnik)\s*[:|]?\s*$/.test(normalizedHead.slice(Math.max(0,label.index-30),label.index))) continue;
+      const number = parsePriceNumber(cell[1]);
+      if (number !== null && number >= 8000 && number <= 500000) amounts.add(number);
     }
   }
   return [...amounts].sort((a, b) => a - b);
@@ -3516,7 +3538,17 @@ function priorityCandidateSeeds(input) {
   const requestedSeats = Number(filters.seats) || 0;
   const requestText = normalized(`${input?.naturalLanguage || ""} ${filters.body || ""}`);
   const asksSuv = /\b(?:suv|crossover|sport utility|terenne|terenne vozidlo)\b/.test(requestText);
-  if (filters.excludedBodies?.includes("SUV") || requestedSeats < 7 || !asksSuv || filters.brandOrigin === "Germany") return [];
+  if (filters.excludedBodies?.includes("SUV") || requestedSeats < 7 || !asksSuv || (filters.body && normalized(filters.body) !== "suv")) return [];
+  if (filters.brandOrigin === "Germany") {
+    return [
+      { brand: "Volkswagen", model: "Tayron" },
+      { brand: "Mercedes-Benz", model: "GLB" },
+      { brand: "Audi", model: "Q7" },
+      { brand: "Mercedes-Benz", model: "GLE" },
+      { brand: "BMW", model: "X7" },
+      { brand: "Mercedes-Benz", model: "GLS" }
+    ].filter(car => !brandIsAvoided(car.brand, filters.avoid));
+  }
 
   // These are search leads, not verified recommendations. They are ordered
   // to put plausible 7-seat variants with 150+ kW and Slovak-market pages first.
@@ -3638,6 +3670,9 @@ async function buildCars(input, state) {
           continue;
         }
         const nonCanonical =
+          (brandKey(brand) === "bmw" && /^(?:i?X[1-7])\s+(?:M?\d{2,3}|xDrive)/i.test(model)) ||
+          (brandKey(brand) === "mercedes benz" && /^GL[A-Z]\s+\d{3}/i.test(model)) ||
+          (brandKey(brand) === "smart" && /^smart\s/i.test(model)) ||
           /\b\d+\s*[- ]?\s*(?:seat|seater|seats|miestne|miestny)\b/i.test(model) ||
           /\b(?:7|seven|six|sixth|five|five-seat)\s*[- ]?\s*(?:seat|seater)\b/i.test(model);
 
@@ -3807,9 +3842,10 @@ async function buildCars(input, state) {
       : "";
     throw new HttpError(
       `Nepodarilo sa overiť tri rôzne vozidlá pre slovenský trh${filterSpecificMessage}. Spoľahlivo overené sú ${verifiedEntries.length} z 3; aplikácia radšej nezobrazí modely, pri ktorých sa požiadavky nepodarilo potvrdiť.`,
-      502,
+      input.filters.seats ? 422 : 502,
       input.filters.seats ? "FILTER_CANDIDATES_NOT_FOUND" : "CURRENT_EU_MODELS_NOT_VERIFIED",
       {
+        skippedHosts: [...(state.skippedHosts || [])],
         attempts: MAX_CANDIDATE_ATTEMPTS,
         attemptsUsed,
         researchedCandidates: researchedCandidateCount,
@@ -3949,7 +3985,7 @@ async function buildCars(input, state) {
 export default async function handler(req, res) {
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, backendVersion: "v67.3" });
+    return json(res, 200, { ok: true, backendVersion: "v67.4" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -3961,7 +3997,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v67.3",
+    backendVersion: "v67.4",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -4003,12 +4039,12 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v67.3",
+      backendVersion: "v67.4",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v67.3 backend error:", {
+    console.error("CARMATCH AI v67.4 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -4025,17 +4061,20 @@ export default async function handler(req, res) {
     if (status === 400 || status === 429) message = cleanString(error.message, 300);
     else if (status === 401) message = "Prihlásenie vypršalo. Prihlás sa znova.";
     else if (status === 504) message = "Overovanie trvalo príliš dlho. Skús to znova.";
+    else if (code === "FILTER_CANDIDATES_NOT_FOUND") {
+      const count = error.details?.verifiedCandidates?.length ?? 0;
+      message = `Podľa všetkých filtrov sa podarilo predbežne overiť ${count} z 3 áut. Skús rozšíriť výber značiek alebo upraviť filtre.`;
+    }
     else if (verification) message = "Nepodarilo sa overiť tri autá podľa tvojich požiadaviek. Skús upraviť filtre alebo vyhľadať znova neskôr.";
     if (consumed) message += refund.refunded ? " Vyhľadávanie sme ti vrátili." : " Vrátenie vyhľadávania sa nepodarilo potvrdiť.";
     return json(res, status, {
       message,
       error: message,
       code,
-      backendVersion: "v67.3",
+      backendVersion: "v67.4",
       refunded: Boolean(refund.refunded),
       refundError: consumed && !refund.refunded ? "REFUND_UNCONFIRMED" : undefined
     });
   }
 }
-// END CARMATCH AI v67.3
-
+// END CARMATCH AI v67.4
