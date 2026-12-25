@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v67.5
+   CARMATCH AI — BACKEND v67.6
    Kompatibilita: frontend app.js v23
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -58,6 +58,8 @@
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
 
+   ZMENY v67.6:
+   - Obmedzenie HTTP 403 a prehľad neúplnej rešerše.
    ZMENY v67.5:
    - Cenník Tayron PG4 a koordinácia paralelných požiadaviek.
    ZMENY v67.4:
@@ -2083,7 +2085,7 @@ async function verifyOfficialPage(candidate,source,state=null) {
   const host=sourceHost(source);
   if (!gates.has(host)) gates.set(host,{active:0,waiting:[]});
   const gate=gates.get(host);
-  const count=()=>state.hostTimeouts?.get(host)||0;
+  const count=()=> (state.hostTimeouts?.get(host)||0)+(state.hostDenials?.get(host)||0);
   while (count()<3 && gate.active+count()>=3) {
     await new Promise(resolve=>gate.waiting.push(resolve));
   }
@@ -2102,7 +2104,7 @@ async function checkPage(candidate, source, state = null) {
 
   const host = sourceHost(source);
   const failures = state ? (state.hostTimeouts ??= new Map()) : new Map();
-  if ((failures.get(host) || 0) >= 3) {
+  if ((failures.get(host) || 0) + (state?.hostDenials?.get(host)||0) >= 3) {
     (state.skippedHosts ??= new Set()).add(host);
     return null;
   }
@@ -2132,6 +2134,10 @@ async function checkPage(candidate, source, state = null) {
     }
 
     if (!response.ok) {
+      if (state && [401,403,429].includes(response.status)) {
+        const denied = state.hostDenials ??= new Map();
+        denied.set(host, response.status===403 ? (denied.get(host)||0)+1 : 3);
+      }
       console.info("CARMATCH AI: OEM status",{host,status:response.status,model:candidate.model});
       await discardOfficialResponse(response);
       return null;
@@ -3819,7 +3825,7 @@ async function buildCars(input, state) {
         attempt: attempt + 1,
         requested: CANDIDATE_BATCH_SIZE,
         returned: generatedCars.length,
-        newlyQueued: candidateQueue.length,
+        newlyQueued: candidateQueue.length - queuedCandidates.length,
         queuedCandidates: candidateQueue.map(item => `${item.brand} ${item.model}`),
         rejectedNames: invalidNames
       });
@@ -3967,6 +3973,22 @@ async function buildCars(input, state) {
 
   const verifiedEntries = [...verifiedByKey.values()].slice(0, 3);
   if (verifiedEntries.length !== 3) {
+    // Only document-backed configurations that also pass the final
+    // filter checks can appear in the explanation of an incomplete search.
+    const confirmed = [];
+    for (const {candidate,sources} of verifiedEntries) {
+      if (!sources.some(s=>s.documentRow)) continue;
+      try {
+        const car = normalizeCar({},candidate,sources,input.filters);
+        validateFilters([car],input.filters);
+        if (car.priceSource && car.currentModelVerified) {
+          confirmed.push({name:car.name, seats:car.seats, power:car.power,
+            priceEUR:parseNumeric(car.price), priceSource:car.priceSource});
+        }
+      } catch (error) {
+        console.warn("CARMATCH AI: incomplete search validation",error?.code||"VALIDATION_ERROR");
+      }
+    }
     const filterSpecificMessage = input.filters.seats
       ? ` s aspoň ${input.filters.seats} potvrdenými sedadlami`
       : "";
@@ -3975,6 +3997,11 @@ async function buildCars(input, state) {
       input.filters.seats ? 422 : 502,
       input.filters.seats ? "FILTER_CANDIDATES_NOT_FOUND" : "CURRENT_EU_MODELS_NOT_VERIFIED",
       {
+        confirmed, germanOnly:input.filters.brandOrigin==="Germany",
+        deniedHosts:Object.fromEntries(state.hostDenials||[]),
+        timeoutHosts:Object.fromEntries(state.hostTimeouts||[]),
+        stopReason: researchedCandidateCount>=MAX_CANDIDATE_RESEARCH ? "research_limit" :
+          consecutiveEmptyCandidateBatches>=3 ? "empty_batches" : "attempt_limit",
         skippedHosts: [...(state.skippedHosts || [])],
         attempts: MAX_CANDIDATE_ATTEMPTS,
         attemptsUsed,
@@ -4115,7 +4142,7 @@ async function buildCars(input, state) {
 export default async function handler(req, res) {
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, backendVersion: "v67.5" });
+    return json(res, 200, { ok: true, backendVersion: "v67.6" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -4127,7 +4154,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v67.5",
+    backendVersion: "v67.6",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -4169,12 +4196,12 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v67.5",
+      backendVersion: "v67.6",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v67.5 backend error:", {
+    console.error("CARMATCH AI v67.6 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -4182,7 +4209,10 @@ export default async function handler(req, res) {
     });
 
     let refund = { refunded: false };
-    if (consumed && token) refund = await refundSearch(token);
+    if (consumed && token) {
+      refund = await refundSearch(token);
+      console.info("CARMATCH AI: refund result",{refunded:refund.refunded===true,code:error?.code});
+    }
 
     const status = error instanceof HttpError ? error.statusCode : 500;
     const code = error instanceof HttpError ? error.code : "BACKEND_ERROR";
@@ -4193,9 +4223,17 @@ export default async function handler(req, res) {
     else if (status === 504) message = "Overovanie trvalo príliš dlho. Skús to znova.";
     else if (code === "FILTER_CANDIDATES_NOT_FOUND") {
       const count = error.details?.verifiedCandidates?.length ?? 0;
-      message = `Predbežne overené autá podľa filtrov — ${count} z 3. ` +
-        (error.details?.skippedHosts?.length ? "Niektoré stránky výrobcov neodpovedali. " : "") +
-        "Skús rozšíriť výber značiek alebo zopakovať vyhľadávanie neskôr.";
+      const details=error.details||{};
+      const notes=[`Predbežný výber podľa filtrov — ${count} z 3.`];
+      for (const car of details.confirmed||[]) {
+        const price = new Intl.NumberFormat("sk-SK").format(car.priceEUR);
+        notes.push(`${car.name} má ${car.seats} miest, výkon ${car.power} a podľa cenníka stojí ${price} €.`);
+      }
+      if (Object.keys(details.deniedHosts||{}).length || Object.keys(details.timeoutHosts||{}).length)
+        notes.push("Časť stránok výrobcov bola nedostupná.");
+      notes.push(details.germanOnly ? "Skús rovnaké zadanie bez obmedzenia na nemecké značky." :
+        "Skús upraviť filtre alebo zopakovať vyhľadávanie neskôr.");
+      message=notes.join(" ");
     }
     else if (verification) message = "Nepodarilo sa overiť tri autá podľa tvojich požiadaviek. Skús upraviť filtre alebo vyhľadať znova neskôr.";
     if (consumed) message += refund.refunded ? " Vyhľadávanie sme ti vrátili." : " Vrátenie vyhľadávania sa nepodarilo potvrdiť.";
@@ -4203,10 +4241,14 @@ export default async function handler(req, res) {
       message,
       error: message,
       code,
-      backendVersion: "v67.5",
+      backendVersion: "v67.6",
+      ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
+        searchSummary:{researched:error.details?.researchedCandidates,
+          stopReason:error.details?.stopReason,confirmed:error.details?.confirmed||[]}
+      } : {}),
       refunded: Boolean(refund.refunded),
       refundError: consumed && !refund.refunded ? "REFUND_UNCONFIRMED" : undefined
     });
   }
 }
-// END CARMATCH AI v67.5
+// END CARMATCH AI v67.6
