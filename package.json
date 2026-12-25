@@ -2,5 +2,8 @@
   "name": "carmatch-ai",
   "version": "1.0.0",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "check": "node --check app.js && node --check api/search.js"
+  }
 }
