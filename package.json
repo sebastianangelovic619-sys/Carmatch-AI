@@ -5,5 +5,8 @@
   "type": "module",
   "scripts": {
     "check": "node --check app.js && node --check api/search.js"
+  },
+  "dependencies": {
+    "unpdf": "1.4.0"
   }
 }
