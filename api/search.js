@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v67.4
+   CARMATCH AI — BACKEND v67.5
    Kompatibilita: frontend app.js v23
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -58,6 +58,8 @@
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
 
+   ZMENY v67.5:
+   - Cenník Tayron PG4 a koordinácia paralelných požiadaviek.
    ZMENY v67.4:
    - Priorita nemeckých SUV, kontrola cenových tabuliek a obmedzenie timeoutov.
 
@@ -1103,6 +1105,7 @@ function assignSourceIds(sources, start = 1, max = MAX_SOURCES_PER_CAR) {
     liveVerified: source.liveVerified === true,
     liveSaleEvidence: source.liveSaleEvidence === true,
     liveUnavailable: source.liveUnavailable === true,
+    documentRow: source.documentRow,
     liveModelCardEvidence: source.liveModelCardEvidence === true
   }));
 }
@@ -1994,7 +1997,105 @@ async function discardOfficialResponse(response) {
   try { await response.body?.cancel(); } catch (_) {}
 }
 
-async function verifyOfficialPage(candidate, source, state = null) {
+// Follow only same-origin links from the live Slovak model catalogue.
+// The catalogue layout is checked before interpreting any monetary column.
+function readTayronRows(pages, filters, now = Date.now()) {
+  const page = pages[0] || "";
+  const date = page.match(/Platí od\s+(\d{1,2})\.(\d{1,2})\.(20\d\d)/i);
+  if (!date || !/Cenník nový Volkswagen Tayron/i.test(page) ||
+      !/Výkon\s+kW\/k/i.test(page) || !/Cenníková\s+cena/i.test(page)) return [];
+  const start = Date.UTC(+date[3], +date[2]-1, +date[1]);
+  if (start > now || now-start > 180*86400000) return [];
+  const option = pages.join("\n").match(/\bPG4\s+7-miestne prevedenie\s*\(nie pre eHybrid\)\s*-\s*Tretí rad sedadiel[^\n]*?podlahy\s+(\d{3,4})(?:\s+\1){4}\s*(?=\n|$)/i);
+  if (!option || filters.seats !== 7 || +option[1] < 100) return [];
+  const results = [];
+  for (const line of page.split("\n")) {
+    // Use the list price before the bonus. Reject plug-ins, incomplete rows,
+    // inconsistent kW/PS pairs and changes to the price column order.
+    const m = line.match(/^\*([A-Z0-9]{4})\s+([12]\.\d (?:e?TSI|TDI)(?: 4MOTION)? DSG(?: \(mild hybrid\))?)\s+(benzín|nafta)\s+7-st\. automatická( \/ 4x4)?\s+(\d{2,3})\s*\/\s*(\d{2,3})\s+([0-9 ]+)€\s*-([0-9 ]+)€\s+([0-9 ]+)€\s*$/i);
+    if (!m) continue;
+    const [,code,engine,fuel,awd,kw,ps,list,discount,sale] = m;
+    const base = parsePriceNumber(list), extra = Number(option[1]);
+    if (base < 10000 || base > 200000 || base - parsePriceNumber(discount) !== parsePriceNumber(sale) ||
+        Math.abs(+kw - ps*0.73549875)>1 || !!awd !== /4motion/i.test(engine)) continue;
+    const row = {code,engine,kw:+kw,base,extra,total:base+extra,drive:awd?"4x4":null,
+      fuel:/mild hybrid/i.test(engine)?"Mild hybrid (benzín)":fuel};
+    if (filters.drive && !drivetrainMatches(row.drive,filters.drive)) continue;
+    if (filters.fuel && fuelKind(row.fuel)!==fuelKind(filters.fuel)) continue;
+    if (row.kw >= (filters.power || 0)) results.push(row);
+  }
+  return results.sort((a,b)=>a.total-b.total);
+}
+
+async function catalogueBytes(url,state,limit,pdf) {
+  const target = new URL(url);
+  if (target.origin !== "https://www.vw.sk" || target.username || target.password) throw Error("origin");
+  const res = await fetchWithTimeout(url,{redirect:"error"},boundedTimeout(state,10000));
+  try {
+    if (!res.ok || !res.body || Number(res.headers.get("content-length"))>limit) throw Error("catalogue HTTP "+res.status);
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of res.body) {
+      size += chunk.length;
+      if (size>limit) throw Error("catalogue size");
+      chunks.push(chunk);
+    }
+    const buf = Buffer.concat(chunks);
+    if (pdf && buf.subarray(0,5).toString()!=="%PDF-") throw Error("pdf signature");
+    return pdf ? new Uint8Array(buf) : buf.toString("utf8");
+  } finally { await discardOfficialResponse(res); }
+}
+
+async function tayronDocument(candidate,offers,state) {
+  if (brandKey(candidate.brand)!=="volkswagen" || normalized(candidate.model)!=="tayron" ||
+      state.filters?.seats!==7 || !hasCurrentSlovakEvidence(candidate,offers)) return null;
+  try {
+    const root = "https://www.vw.sk/tayron/tayron/cenniky-a-katalogy";
+    const html = await catalogueBytes(root,state,2000000,false);
+    if (!/\bSUV Volkswagen Tayron\b|Volkswagen Tayron rozširuje rodinu SUV/i.test(stripHtml(html,120000))) return null;
+    const links = new Set();
+    for (const [tag] of html.matchAll(/<a\b[^>]{1,2500}>/gi)) {
+      if (!/data-gtm-element-type=["']cennik["']/i.test(tag)) continue;
+      const path = tag.match(/data-gtm-element-url=["'](\/dam\/files\/download\/[a-z0-9/-]+\/Tayron-[\d.]+\.pdf)["']/i)?.[1];
+      if (path) links.add(new URL(path,root).href);
+    }
+    if (links.size!==1) throw Error("catalogue link missing or ambiguous");
+    const [url] = links;
+    const bytes = await catalogueBytes(url,state,3500000,true);
+    const {extractText}=await import("unpdf");
+    const {text}=await extractText(bytes);
+    const [row]=readTayronRows(text,state.filters);
+    if (!row) throw Error("no compatible row or changed layout");
+    console.info("CARMATCH AI: VW PDF verified",row);
+    return {title:"Volkswagen Tayron | Cenník",url,documentRow:row,
+      snippet:`Volkswagen Tayron SUV | ${row.code} ${row.engine} ${row.kw} kW | ${row.fuel} ${row.drive||""} | PG4 7 miest | Cena vozidla ${row.total} €`};
+  } catch(e) {
+    if (e.code==="REQUEST_TIME_BUDGET_EXHAUSTED") throw e;
+    console.warn("CARMATCH AI: VW PDF unavailable",cleanString(e.message,120));
+    return null;
+  }
+}
+
+// Reserve host capacity before starting fetch, including across cars.
+async function verifyOfficialPage(candidate,source,state=null) {
+  if (!state) return checkPage(candidate,source,state);
+  const gates = state.hostGates ??= new Map();
+  const host=sourceHost(source);
+  if (!gates.has(host)) gates.set(host,{active:0,waiting:[]});
+  const gate=gates.get(host);
+  const count=()=>state.hostTimeouts?.get(host)||0;
+  while (count()<3 && gate.active+count()>=3) {
+    await new Promise(resolve=>gate.waiting.push(resolve));
+  }
+  gate.active++;
+  try { return await checkPage(candidate,source,state); }
+  finally {
+    gate.active--;
+    for (const wake of gate.waiting.splice(0)) wake();
+  }
+}
+
+async function checkPage(candidate, source, state = null) {
   const url = safeHttpsUrl(source?.url);
   if (!url || !isOfficialManufacturerSource(candidate.brand, source) || !isEuropeanManufacturerSource(candidate.brand, source)) return null;
   if (!vehicleMatchesSource(candidate, source) && !modelMatchesText(candidate.model, url)) return null;
@@ -2031,10 +2132,11 @@ async function verifyOfficialPage(candidate, source, state = null) {
     }
 
     if (!response.ok) {
+      console.info("CARMATCH AI: OEM status",{host,status:response.status,model:candidate.model});
       await discardOfficialResponse(response);
       return null;
     }
-    failures.set(host, 0);
+    // Count cumulative timeouts for this request, including parallel attempts.
     const contentType = String(response.headers.get("content-type") || "").toLowerCase();
     if (contentType && !/(text\/html|application\/xhtml\+xml)/.test(contentType)) {
       await discardOfficialResponse(response);
@@ -2057,7 +2159,7 @@ async function verifyOfficialPage(candidate, source, state = null) {
     const pageText = stripHtml(html, 100000);
     const metaFacts = extractOfficialMetaFacts(html);
     const jsonLdFacts = extractJsonLdFacts(html);
-    const merged = cleanString(`${title}. ${metaFacts}. ${jsonLdFacts}. ${pageText}`, MAX_SOURCE_SNIPPET);
+    const merged = cleanString(`${title}. ${metaFacts.slice(0,500)}. ${jsonLdFacts.slice(0,800)}. ${pageText}`, MAX_SOURCE_SNIPPET);
 
     // Current Slovak OEM sites sometimes put several exact model cards on a
     // single live models/offer page (for example Peugeot E-Bonus). Do not
@@ -2280,7 +2382,8 @@ async function collectModelSources(candidates, firstId, searchState) {
       selectedByUrl.set(source.url, source);
     }
 
-    const selected = [...selectedByUrl.values()].slice(0, MAX_SOURCES_PER_CAR);
+    const doc = await tayronDocument(candidate,enrichedOfferSources,searchState);
+    const selected = [...(doc?[doc]:[]), ...[...selectedByUrl.values()].filter(x=>x.url!==doc?.url)].slice(0, MAX_SOURCES_PER_CAR);
     const qualifyingOfferSources = selected.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model));
     const hasOfficialSlovakOffer = hasCurrentSlovakEvidence(candidate, selected);
 
@@ -3051,6 +3154,23 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
   const evidence = technicalEvidenceSources.map(textOfSource).join("\n\n");
   const currentText = marketEvidenceSources.map(textOfSource).join("\n\n");
 
+  const doc = technicalEvidenceSources.find(s=>s.documentRow);
+  if (doc && marketEvidenceSources.length && filters.seats===7) {
+    const row=doc.documentRow;
+    const offer=marketEvidenceSources[0];
+    const car = {...identity, body:"SUV", seats:7, verifiedSeatOptions:[7], engine:row.engine,
+      power:row.kw+" kW", price:row.total+" €", priceSource:doc.url, officialUrl:offer.url,
+      currentModelVerified:true, marketStatus:"verified", generation:null, modelYear:null, year:null,
+      generationStatus:"unverified", modelYearStatus:"unverified", trim:"Neoverené",
+      drivetrain:row.drive||"Neoverené", fuel:row.fuel, transmission:"7-st. automatická DSG",
+      lengthMm:null,trunkLiters:null,consumptionWltp:"Neoverené", maintenance:"Neoverené",
+      selectedVariantAnchor:row.code, selectedVariantSourceCount:1, technicalEvidenceSourceCount:1,
+      officialTechnicalSourceCount:1, seatEvidenceSourceCount:1, sourceIds:[offer.id,doc.id],
+      reason:`Cenníková cena ${row.base} € plus ${row.extra} € za sedemmiestne prevedenie PG4. Výpočet bez bonusov.`,
+      pros:["Tretí rad s dvomi samostatnými sedadlami"],cons:["Za sedem miest sa pripláca."]};
+    validateFilters([car],filters);
+    return car;
+  }
   const rawGeneration = cleanString(raw.generation, 120);
   const generation = rawGeneration && hasCorroboratedTechnicalSupport(identity.brand, technicalEvidenceSources,
     source => verifyGeneration(rawGeneration, textOfSource(source)))
@@ -3569,6 +3689,7 @@ function priorityCandidateSeeds(input) {
 /* ---------------------------- MAIN SEARCH ---------------------------- */
 
 async function buildCars(input, state) {
+  state.filters=input.filters;
   assertRequestBudget(state, "general_research");
   const generalSourcesRaw = await searchSources(buildGeneralQuery(input), state, { deep: true });
   const generalSources = assignSourceIds(generalSourcesRaw, 1, 5);
@@ -3744,7 +3865,16 @@ async function buildCars(input, state) {
           const candidateSeats = input.filters.seats
             ? verifiedSeatCounts(candidate.brand, candidateSeatSources)
             : [];
-          const feasibility = candidateEvidenceFeasibility(candidate, rows, input.filters);
+          const documentSource=rows.find(source=>source.documentRow);
+          if (brandKey(candidate.brand)==="volkswagen" && normalized(candidate.model)==="tayron" && input.filters.seats===7 && !documentSource) {
+            addRejected(candidate,"seven_seat_package_unconfirmed");
+            continue;
+          }
+          const feasibility = candidateEvidenceFeasibility(candidate, documentSource?[documentSource]:rows, input.filters);
+          if (documentSource) {
+            try { normalizeCar({},candidate,rows,input.filters); }
+            catch { addRejected(candidate,"document_variant_outside_filters"); continue; }
+          }
           if (feasibility.overBudget || feasibility.belowPower) {
             const rejectionReason = feasibility.overBudget
               ? "official_price_above_budget"
@@ -3985,7 +4115,7 @@ async function buildCars(input, state) {
 export default async function handler(req, res) {
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, backendVersion: "v67.4" });
+    return json(res, 200, { ok: true, backendVersion: "v67.5" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -3997,7 +4127,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v67.4",
+    backendVersion: "v67.5",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -4039,12 +4169,12 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v67.4",
+      backendVersion: "v67.5",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v67.4 backend error:", {
+    console.error("CARMATCH AI v67.5 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -4063,7 +4193,9 @@ export default async function handler(req, res) {
     else if (status === 504) message = "Overovanie trvalo príliš dlho. Skús to znova.";
     else if (code === "FILTER_CANDIDATES_NOT_FOUND") {
       const count = error.details?.verifiedCandidates?.length ?? 0;
-      message = `Podľa všetkých filtrov sa podarilo predbežne overiť ${count} z 3 áut. Skús rozšíriť výber značiek alebo upraviť filtre.`;
+      message = `Predbežne overené autá podľa filtrov — ${count} z 3. ` +
+        (error.details?.skippedHosts?.length ? "Niektoré stránky výrobcov neodpovedali. " : "") +
+        "Skús rozšíriť výber značiek alebo zopakovať vyhľadávanie neskôr.";
     }
     else if (verification) message = "Nepodarilo sa overiť tri autá podľa tvojich požiadaviek. Skús upraviť filtre alebo vyhľadať znova neskôr.";
     if (consumed) message += refund.refunded ? " Vyhľadávanie sme ti vrátili." : " Vrátenie vyhľadávania sa nepodarilo potvrdiť.";
@@ -4071,10 +4203,10 @@ export default async function handler(req, res) {
       message,
       error: message,
       code,
-      backendVersion: "v67.4",
+      backendVersion: "v67.5",
       refunded: Boolean(refund.refunded),
       refundError: consumed && !refund.refunded ? "REFUND_UNCONFIRMED" : undefined
     });
   }
 }
-// END CARMATCH AI v67.4
+// END CARMATCH AI v67.5
