@@ -1,8 +1,6 @@
 {
-  "$schema": "https://openapi.vercel.sh/vercel.json",
-  "functions": {
-    "api/search.js": {
-      "maxDuration": 300
-    }
-  }
+  "name": "carmatch-ai",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module"
 }
