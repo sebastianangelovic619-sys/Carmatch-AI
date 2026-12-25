@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v67
+   CARMATCH AI — BACKEND v67.1
    Kompatibilita: frontend app.js v22
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -58,6 +58,10 @@
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
 
+   ZMENY v67.1:
+   - Presná číselná zhoda cien, rozmerov, spotreby a výkonu.
+   - Zachovanie dôkazu o ponuke, filtre 4x2 a slovenské textové požiadavky.
+   - Rozlíšenie nabíjania, modelových označení a chýb JSON.
    ZMENY v67:
    - Presnejšie čítanie rozpočtu, výkonu a rozmerov zo slovenskej požiadavky.
    - Opakovaná kontrola neúplnej trojice a ochrana pred chybnou odpoveďou RPC.
@@ -491,7 +495,32 @@ function inferNaturalLanguageFilters(query) {
       }
     }
   }
-  if (/\bsuv\b/i.test(text)) inferred.body = "SUV";
+  const bodyTypes = { suv: "SUV", kombi: "Kombi", sedan: "Sedan", kupe: "Kupé", hatchback: "Hatchback", mpv: "MPV" };
+  const choices = [];
+  for (const match of text.matchAll(/\b(suv|kombi|sedan|kupe|hatchback|mpv)\b/g)) {
+    if (/\b(?:nechcem|bez|nie|okrem|ziadne|vylucit)\s*$/.test(text.slice(0,match.index))) {
+      (inferred.excludedBodies ||= []).push(bodyTypes[match[1]]);
+    } else choices.push(bodyTypes[match[1]]);
+  }
+  if (new Set(choices).size === 1 && !inferred.excludedBodies?.includes(choices[0])) inferred.body = choices[0];
+  const positive = text.replace(/\b(?:nechcem|bez|nie|okrem) (?:diesel|naftu|benzin|4x4|awd|4x2)\b/g," ");
+  const drive = [...positive.matchAll(/\b(4x4|awd|4wd|4x2|fwd|rwd)\b/g)];
+  if (drive.length === 1) inferred.drive = drive[0][1].toUpperCase().replace("X","x");
+  const fuels = [...positive.matchAll(/\b(diesel|nafta|naftovy|benzin|benzinovy|elektromobil|elektricke|elektricky|plug in hybrid|hybrid)\b/g)];
+  if (fuels.length === 1) inferred.fuel = fuelKind(fuels[0][1]);
+  const trunk = numericText.match(/\b(?:kufor|kufrom|objem kufra|batozinovy priestor)\s*:?\s*(nad|viac ako|aspon|min(?:imalne)?\.?|od)?\s*(\d{2,4})\s*(?:l|litrov|litre)\b/);
+  if (trunk) inferred.trunk = Number(trunk[2]) + (["nad","viac ako"].includes(trunk[1]) ? 1 : 0);
+  const year = text.match(/\bod (?:roku |roka )?(20\d\d)\b(?! (?:eur|km|mm|kg|l)\b)/);
+  if (year) inferred.year = Number(year[1]);
+  const avoids = [];
+  for (const match of numericText.matchAll(/\b(?:bez|okrem|nechcem|vylucit)\s+(?:znacky\s+)?([^.;!?]+)/g)) {
+    for (const part of match[1].split(/,|\s+(?:a|ani|alebo)\s+/)) {
+      const key = Object.keys(OFFICIAL_ROOTS).find(b => brandAliases(b).some(alias => normalized(part).startsWith(normalized(alias)+" ") || normalized(part) === normalized(alias)));
+      if (key) avoids.push(key);
+      else break;
+    }
+  }
+  if (avoids.length) inferred.avoid = [...new Set(avoids)].join(", ");
 
   // "Nad X kW" is treated as strictly greater than X, not greater-or-equal.
   const powerPattern = /(?:\b(?:vykonom|vykon|power)(?:\s+(?:motora|systemu))?\s*:?\s*(nad|aspon|min(?:imalne)?\.?|od|viac ako|viac nez|>=|>|≥)?|(?:\b(nad|aspon|min(?:imalne)?\.?|od|viac ako|viac nez)|([>]=?|≥)))\s*(\d+(?:[.,]\d+)?)\s*(?:kw|kilowatts?)\b/g;
@@ -1065,7 +1094,8 @@ function assignSourceIds(sources, start = 1, max = MAX_SOURCES_PER_CAR) {
     snippet: cleanString(source.snippet, MAX_SOURCE_SNIPPET),
     liveVerified: source.liveVerified === true,
     liveSaleEvidence: source.liveSaleEvidence === true,
-    liveUnavailable: source.liveUnavailable === true
+    liveUnavailable: source.liveUnavailable === true,
+    liveModelCardEvidence: source.liveModelCardEvidence === true
   }));
 }
 
@@ -1151,7 +1181,7 @@ function shouldFallbackToJsonObject(statusCode, data) {
   const message = normalized(
     `${data?.error?.message || data?.message || data?.error || ""} ${data?.error?.code || ""}`
   );
-  return /failed to validate json|generated json does not match|schema validation|json schema|json_validate_failed|failed to generate json|response format.*not supported|structured output.*not supported|does not support.*schema/.test(message);
+  return /failed to validate json|generated json does not match|schema validation|json schema|json validate failed|failed to generate json|response format.*not supported|structured output.*not supported|does not support.*schema/.test(message);
 }
 
 async function callChat(provider, apiKey, model, prompt, maxTokens, schema, schemaName, state = null) {
@@ -1579,7 +1609,7 @@ function modelMatchesText(model, value) {
   if (!wanted || !hay) return false;
   if (` ${hay} `.includes(` ${wanted} `)) return true;
   const compact = wanted.replace(/\s+/g, "");
-  if (compact.length >= 3 && hay.replace(/\s+/g, "").includes(compact)) return true;
+  if (compact.length >= 3 && new RegExp("\\b" + compact.split("").join("\\s*") + "\\b").test(hay)) return true;
   return false;
 }
 
@@ -2431,6 +2461,8 @@ function extractPowerKwValuesFromText(value) {
     const start = match.index || 0;
     const before = source.slice(Math.max(0, start - 180), start);
     const after = source.slice(start + match[0].length, start + match[0].length + 45);
+    if (/(?:\bnabijanie|\bvykon nabijania|\bnabijaci vykon|\bdc|\bac|\bcharging)(?: (?:do|az|na|max|maximalne|vykon|power|dc|ac)){0,4}$/.test(normalized(before)) ||
+        /^\s*(?:DC\b|AC\b|nab[ií]janie\b)/i.test(after)) return true;
     const labels = [
       { pattern: /(?:dc|ac)\s*(?:fast\s*)?charging(?:\s+power)?/gi, kind: "charging" },
       { pattern: /(?:charging|charger|nab[ií]jac[ií])\s*(?:power|rate|v[yý]kon)/gi, kind: "charging" },
@@ -2491,63 +2523,4 @@ function extractPowerKwValuesFromText(value) {
     if (!values.size) {
       const headerIndex = raw.search(slovakHorsepowerHeader);
       const tail = raw.slice(headerIndex + raw.slice(headerIndex).match(slovakHorsepowerHeader)[0].length, headerIndex + 260);
-      for (const match of tail.matchAll(/\b(\d{2,3})\b/g)) {
-        const number = Number(match[1]);
-        if (number >= 25 && number <= 1500) values.add(slovakKToKw(number));
-      }
-    }
-  }
-
-  // 6) Explicit PS/CV/KS and hp/BHP values when kW is not separately declared.
-  if (!values.size) {
-    for (const match of raw.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:PS|CV|KS)\b/gi)) {
-      const number = Number(match[1].replace(",", "."));
-      if (number >= 25 && number <= 1500) values.add(psToKw(number));
-    }
-    for (const match of raw.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:hp|bhp)\b/gi)) {
-      const number = Number(match[1].replace(",", "."));
-      if (number >= 25 && number <= 1500) values.add(hpToKw(number));
-    }
-  }
-  return [...values].filter(number => number >= 20 && number <= 1000).sort((a, b) => a - b);
-}
-
-function resolveVerifiedPowerKw(value, sources) {
-  const proposedValues = extractPowerKwValuesFromText(value);
-  if (!proposedValues.length) return null;
-  const proposed = proposedValues[0];
-  const supported = [...new Set((sources || []).flatMap(source => extractPowerKwValuesFromText(textOfSource(source))))];
-  const closest = supported.map(number => ({ number, difference: Math.abs(number - proposed) }))
-    .filter(item => item.difference <= 0.51)
-    .sort((a, b) => a.difference - b.difference)[0];
-  return closest ? closest.number : null;
-}
-
-function verifyPower(value, evidence) {
-  if (!evidence) return false;
-  const proposedValues = extractPowerKwValuesFromText(value);
-  if (!proposedValues.length) return false;
-  const evidenceValues = extractPowerKwValuesFromText(evidence);
-  return proposedValues.some(amount => evidenceValues.some(number => Math.abs(amount - number) <= 0.51));
-}
-
-function verifyUnitNumber(value, evidence, unitPattern, tolerance = 0.03, minimum = 1) {
-  const amount = parseNumeric(value);
-  if (amount === null || !evidence) return false;
-  const regex = new RegExp(`(\\d+(?:[.,]\\d+)?)\\s*${unitPattern}`, "gi");
-  return [...evidence.matchAll(regex)].some(match => {
-    const found = parseNumeric(match[1]);
-    return found !== null && approximatelyEqual(amount, found, tolerance, minimum);
-  });
-}
-
-function extractSeatCountsFromEvidence(value) {
-  const raw = String(value || "");
-  const text = normalized(raw);
-  const counts = new Set();
-  const add = value => {
-    const number = Number(value);
-    if (Number.isInteger(number) && number >= 2 && number <= 9) counts.add(number);
-  };
-
-  // Numeric forms
+      for (const match of tail.matchAll(/\b(\d{2,3}
