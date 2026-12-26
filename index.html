@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f7f8fb">
   <meta name="description" content="Porovnaj tri nové autá podľa svojho rozpočtu, rozmerov a ďalších požiadaviek na slovenskom trhu.">
   <title>CARMATCH AI — Nájdi svoje ideálne auto</title>
-  <link rel="stylesheet" href="style.css?v=18">
+  <link rel="stylesheet" href="style.css?v=19">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <script>
     window.CARMATCH_CONFIG = {
@@ -16,7 +16,7 @@
     };
   </script>
   <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script defer src="app.js?v=26-test1"></script>
+  <script defer src="app.js?v=28"></script>
 </head>
 <body>
 <div class="page-shell">
@@ -55,6 +55,8 @@
               <label class="field"><span>Pohon</span><select id="drive"><option value="">Ľubovoľný</option><option>4x4</option><option>4x2</option><option value="FWD">Predný</option><option value="RWD">Zadný</option></select></label>
               <label class="field"><span>Palivo</span><select id="fuel"><option value="">Ľubovoľné</option><option>Benzín</option><option>Diesel</option><option>Hybrid</option><option>Elektrické</option><option>Plug-in hybrid</option></select></label>
               <label class="field"><span>Karoséria</span><select id="body"><option value="">Ľubovoľná</option><option>SUV</option><option>Kombi</option><option>Sedan</option><option>Hatchback</option><option>Kupé</option><option>MPV</option></select></label>
+              <label class="field"><span>Prevodovka</span><select id="transmission"><option value="">Ľubovoľná</option><option>Automat</option><option>Manuál</option></select></label>
+              <label class="field"><span>Max. WLTP (l/100 km)</span><input id="maxConsumption" type="number" step="0.1" min="0.1" inputmode="decimal" placeholder="7,5"></label>
               <label class="field"><span>Vzhľad</span><select id="style"><option value="">Ľubovoľný</option><option>Športový</option><option>Elegantný</option><option>Luxusný</option></select></label>
               <label class="field"><span>Max. dĺžka (m)</span><input id="length" type="text" inputmode="decimal" placeholder="4,850" maxlength="6"></label>
               <label class="field"><span>Modelový rok od</span><input id="year" type="number" min="2000" inputmode="numeric" placeholder="2026"></label>
@@ -64,14 +66,8 @@
           <button type="submit" class="search-button" id="searchButton" disabled>
             <span class="button-icon">⌕</span><span class="button-label">Nájsť moje auto</span><span class="button-arrow">→</span>
           </button>
-          <div id="helperText" class="helper-text">Vyplnené filtre majú prednosť pred textom.</div>
+          <div id="helperText" class="helper-text">Vyplnené filtre majú prednosť. Ak chýbajú tri overené autá, doplníme aj iné značky v rámci jedného pokusu.</div>
           <div id="status" class="status" role="status" aria-live="polite"></div>
-          <div id="compareOption" hidden>
-            <p class="helper-text" id="compareText"></p>
-            <button type="button" class="search-button" id="compareButton" aria-describedby="compareText">
-              <span class="button-label">Porovnať aj iné značky</span><span class="button-arrow">→</span>
-            </button>
-          </div>
           <div class="usage-info"><span id="usageCount"></span><span><strong id="remainingSearches"></strong></span></div>
           <div class="trust-row"><span><i></i>3 odporúčania</span><span><i></i>Slovenský trh</span><span><i></i>Zdroje cien</span></div>
         </form>
@@ -82,6 +78,7 @@
         <div><div class="section-kicker">VÝSLEDOK VYHĽADÁVANIA</div><h2 id="resultsTitle">Autá pre teba</h2></div>
         <div class="result-count" id="resultsCount"></div>
       </div>
+      <p class="selection-note" id="resultNotice" hidden></p>
       <div class="results-grid" id="results"></div>
     </section>
   </main>
