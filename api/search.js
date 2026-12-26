@@ -1,337 +1,9 @@
 "use strict";
 
-/* ============================================================
-   CARMATCH AI — BACKEND v68.1
-   Kompatibilita: frontend app.js v26
-   Endpoint: POST /api/search
-   package.json: { "type": "module" }
-
-   ZMENY v51:
-   - Generovanie kandidátov už nežiada iba tri modely vrátane uzamknutých;
-     vytvára samostatný zásobník nových kandidátov, čím sa neplytvá miestami.
-   - Až osem nových kandidátov na jednu AI dávku, priebežný front a ochrana
-     pred opakovaním zamietnutých, overených alebo už zaradených modelov.
-   - Najviac desať kandidátov sa preverí v jednom requeste; rozpočet sa
-     prispôsobuje počtu ešte chýbajúcich vozidiel.
-   - Rešerš sa delí na dôkaz aktuálnej slovenskej ponuky a technické údaje;
-     technické rešerše sa spustia až po potvrdení aktuálnej ponuky.
-   - Pri neúspešnom overení sa zachová prísna ochrana proti zobrazovaniu
-     neaktuálnych modelov; chyba obsahuje aj zoznam nepreverených kandidátov.
-
-   ZMENY v56:
-   - Zmenšený finálny AI prompt: najviac 7 zdrojov na auto a kratšie
-     úryvky; pôvodné kompletné zdroje zostávajú v backendovej validácii.
-   - Vyšší výstupný limit finálneho JSON, aby Qwen neodrezával povinné polia.
-   - Predĺžený timeout OpenRouter fallbacku a pridaná diagnostika veľkosti
-     finálneho promptu a počtu odoslaných zdrojov.
-   - Opravené zlyhanie finálnej syntézy pri Groq limite 8 000 TPM.
-
-   ZMENY v55:
-   - Jeden časový rozpočet pre celé vyhľadávanie; externé API volania
-     dostanú len toľko času, koľko zostáva pred bezpečným ukončením.
-   - Kontrola rozpočtu pred rešeršou, AI, živým overením a fotografiami;
-     vyčerpanie času sa vráti ako čitateľná chyba a spustí refund kvóty.
-   - Fotografia je nepovinný doplnok: jej nedostupnosť nezruší tri inak
-     overené autá; frontend v22 zobrazí placeholder a skúsi vlastný fallback.
-   - Opravené parsovanie tisícových oddeľovačov, rozpoznanie generácie
-     s diakritikou a vylúčenie značiek aj cez bežné skratky (napr. VW).
-   - Doplnená diagnostika verzie backendu a časového rozpočtu.
-
-   ZMENY v54:
-   - Opravené oddelenie dôkazu aktuálnej slovenskej ponuky od dôkazu
-     technických parametrov: trhové overenie zostáva výhradne oficiálne,
-     technické fakty môžu čerpať aj z dôveryhodných európskych databáz.
-   - Technické údaje sa prijmú iba z oficiálneho živého modelového zdroja
-     alebo po zhode aspoň dvoch nezávislých dôveryhodných domén.
-   - Zdroje pre finálnu odpoveď sa vyberajú oddelene: zachovajú sa živé
-     slovenské ponukové stránky aj relevantné technické zdroje; zvýšený
-     limit zdrojov na auto zabraňuje vytlačeniu technických údajov.
-   - Oficiálne európske technické stránky sa teraz tiež živo kontrolujú,
-     nielen slovenské stránky.
-   - Modelový rok a generácia sa vyhodnocujú z overených technických
-     zdrojov s požiadavkou na nezávislé potvrdenie, nie iba z ponukových stránok.
-   - Fotografie možno bezpečne prijať aj bez explicitného modelového roku
-     alebo generácie, ale iba z aktuálnej oficiálnej produktovej stránky
-     alebo z dôveryhodného zdroja s označením aktuálneho roka.
-   - Pridaná extrakcia meta popisov a JSON-LD z oficiálnych stránok, aby
-     sa nestrácali technické fakty uložené v štruktúrovaných dátach.
-   - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
-     dostupnosť iba z overenej živej slovenskej produktovej stránky.
-
-   ZMENY v68.1:
-   - Doplnenie údajov podľa verzie. Oddelené objemy kufra podľa polohy sedadiel.
-   ZMENY v68:
-   - Výber podľa overených cenníkov, doplnenie cez bežné vyhľadávanie.
-   - Overenie cien, sedadiel, konfigurátorov a údajov o údržbe.
-   - Vyhľadanie fotografií podľa výbavy, označenie ilustrácií.
-   ZMENY v67.8:
-   - Priame overenie cenníka a ukončenie opakovaných prázdnych dávok.
-   ZMENY v67.7:
-   - Front pred AI, krátky odklad pri HTTP 429 a zachovanie doložených údajov.
-   ZMENY v67.6:
-   - Obmedzenie HTTP 403 a prehľad neúplnej rešerše.
-   ZMENY v67.5:
-   - Cenník Tayron PG4 a koordinácia paralelných požiadaviek.
-   ZMENY v67.4:
-   - Priorita nemeckých SUV, kontrola cenových tabuliek a obmedzenie timeoutov.
-
-   ZMENY v67.3:
-   - GET /api/search?health=1 overí načítanie modulu bez spotrebovania kvóty.
-
-   ZMENY v67.2:
-   - Presná číselná zhoda cien, rozmerov, spotreby a výkonu.
-   - Zachovanie dôkazu o ponuke, filtre 4x2 a slovenské textové požiadavky.
-   - Rozlíšenie nabíjania, modelových označení a chýb JSON.
-   ZMENY v67:
-   - Presnejšie čítanie rozpočtu, výkonu a rozmerov zo slovenskej požiadavky.
-   - Opakovaná kontrola neúplnej trojice a ochrana pred chybnou odpoveďou RPC.
-   - Verejné hlášky bez technických detailov poskytovateľov.
-
-   ZMENY v66:
-   - Prirodzený text zachováva desatinné hranice výkonu, napr. 150,01 kW.
-   - Výkon DC/AC nabíjania sa nepočíta ako výkon motora alebo systému.
-   - Predbežné overenie ceny/výkonu používa iba aktuálne technické zdroje
-     konkrétneho modelu; archívne alebo neaktuálne stránky nestačia.
-   - Opravené aj rozpoznanie Groq TPM limitu, aby sa nevynechával fallback.
-   - Zachované sú pôvodné kontroly slovenskej ponuky, ceny, sedadiel,
-     motorizácie, konfigurátora, fotografie a presne troch výsledkov.
-
-   ZMENY v65:
-   - Pri aktívnom rozpočte sa kandidát bez overenej oficiálnej slovenskej
-     ceny vyradí ešte pred finálnou AI; pri minimálnom výkone sa rovnako
-     vyžaduje doložený výkon z dôveryhodného oficiálneho európskeho zdroja.
-     Vyhľadávanie pokračuje na náhradných modeloch namiesto toho, aby sa
-     neoveriteľný kandidát dostal do finálnej trojice a zlyhal až na konci.
-   - Predvýber už neberie nemecký/český cenník ako dôkaz slovenskej ceny;
-     cenové dôkazy sa počítajú len zo slovenských oficiálnych zdrojov.
-   - Finálny prompt cielene vyberá živú slovenskú ponuku, slovenský cenník,
-     technický zdroj s výkonom a zdroj so sedadlami; ku každému zdroju pridá
-     transparentne extrahované ceny, výkony a počty sedadiel. Údaje z rôznych
-     riadkov alebo zdrojov sa stále nesmú automaticky spájať do jednej verzie.
-   - Výber úryvkov dáva vyššiu prioritu cenám, cenníkom a presným názvom
-     motorizácií, aby sa nestratili pri skracovaní podkladov.
-   - Qwen pri chybe json_validate_failed dostane kompatibilný JSON Object
-     fallback namiesto okamžitého ukončenia pokusu.
-   - OpenRouter timeout je nastaviteľný cez OPENROUTER_TIMEOUT_MS a má
-     bezpečný predvolený limit 16 sekúnd, aby free routovanie malo viac času.
-   - Finálny výstupný tokenový limit je mierne znížený na 1 600 tokenov.
-
-   ZMENY v64:
-   - Výkon sa bezpečne extrahuje aj z označenia motorizácie, ak AI
-     nevyplní samostatné pole power; hodnota musí byť potvrdená zdrojmi.
-   - Výkonová kotva sa vyhodnocuje z konkrétneho kW údaja, nie z odhadu.
-   - Tavily HTTP 4xx (vrátane HTTP 432) pozastaví Tavily iba pre aktuálny
-     request, aby sa neopakovali desiatky rovnakých zlyhaní; Serper pokračuje.
-   - Groq pri TPM limite preskočí zbytočný druhý GPT-OSS pokus a pokračuje
-     na ďalší odlišný model / OpenRouter fallback.
-   - Pri chybe vygenerovaného JSON sa neopakuje zbytočný plain request,
-     ak provider výslovne odmietol vygenerovaný JSON ako neplatný.
-   - Zmenšený finálny prompt a tokenový rozpočet na zníženie 429 TPM chýb.
-
-   ZMENY v63:
-   - Finálna validácia už nezamieňa chýbajúci názov motora s chýbajúcim
-     výkonom: ak AI názov motora nevráti, možno použiť iba presne doložený
-     výkon ukotvený v technických zdrojoch; cena a sedadlá sa potom musia
-     potvrdiť v tom istom zúženom súbore zdrojov. Názov motora sa nikdy nehádá.
-   - Ak zdroje obsahujú viac výkonových verzií, automatické prijatie bez
-     presného identifikátora motorizácie je zablokované.
-   - Finálny prompt uprednostňuje technické zdroje a poskytuje dlhšie úryvky
-     pri menšom počte zdrojov, aby sa znížilo riziko odrezania kľúčových údajov
-     aj spotreba tokenov na jednu požiadavku.
-   - Opravné pokyny modelu výslovne zakazujú domýšľať názov motora alebo
-     spájať cenu, výkon a sedadlá z rozdielnych verzií.
-
-   ZMENY v62:
-   - Opravené rozpoznávanie živých oficiálnych modelových kariet na stránkach
-     slovenských importérov; vyžaduje presný model, aktívny obchodný signál
-     a živú stránku, nie iba URL slug alebo všeobecný článok.
-   - Oficiálne slovenské technické/cenníkové PDF na regionálnych CDN doménach
-     sa rozpoznajú podľa kombinácie jednoznačných slovenských technických
-     označení; samostatne však stále nemôžu dokazovať aktívny predaj.
-   - Rozšírená extrakcia oficiálnych cien z cenníkových tabuliek a kariet
-     „cena od“. Zvýhodnenia, bonusy, akontácie a splátky sa naďalej vylučujú.
-   - Predvýber už nezamieta kandidáta len preto, že krátky výsledok hľadania
-     neobsahoval cenu. Neznáma cena sa odloží na kontrolu konkrétnej verzie;
-     konečná kontrola rozpočtu zostáva povinná.
-   - Výkon sa naďalej kontroluje striktne v kW. 150 kW nespĺňa 150,01 kW;
-     PS/hp konverzia sa nesmie použiť na vytvorenie falošnej presnosti.
-   - Zlepšené priradenie motorizácie, ceny, výkonu a sedadiel k jednej verzii.
-   - Rozšírená diagnostika cien a výkonov podľa jednotlivých oficiálnych zdrojov.
-   - Pri kombinácii rozpočtu, výkonu a sedadiel sa vyžaduje súvislý presný
-     identifikátor motorizácie aj s kW; nepostačuje zhoda oddelených slov.
-   - Prioritný zoznam kandidátov je zoradený podľa pravdepodobnosti vhodnej
-     7-miestnej konfigurácie; každý model stále potrebuje plné živé overenie.
-   - Finálny AI blok dostane o jeden zdroj viac pre bezpečnejšie overenie
-     kombinácie motorizácie, ceny a konfigurácie sedadiel.
-   - Prázdna dávka kandidátov spustí najviac dva kontrolované opakované pokusy;
-     systém neukončí rešerš predčasne, keď ešte zostáva časový a rešeršný rozpočet.
-
-   - PS/hp konverzia na kW sa pri chýbajúcej priamej hodnote zaokrúhľuje
-     nadol na celé kW; 204 PS sa tak nesfalšuje na 150,0419 kW.
-   - Užšia kontrola výkonu zabraňuje zámene motorizácií a 2 kW tolerancii.
-   - Finálny výkon sa vracia podľa hodnoty, ktorú skutočne podporuje zdroj.
-   - Ceny sa extrahujú podľa kontextu základnej/cenníkovej/akciovej ceny;
-     zľavy, zvýhodnenia, splátky, leasing a akontácie sa ignorujú.
-   - Kandidát bez overiteľnej ceny sa pri zadanom rozpočte neprezentuje
-     ako vhodný. Diagnostika uvádza chýbajúce zdroje ceny a výkonu.
-   - Finálny AI výber musí použiť konkrétnu motorizáciu, ktorá spĺňa všetky
-     filtre naraz; pri prvom nesúlade sa vykoná jeden opravný AI pokus.
-   - Rozšírené diagnostické detaily finálnej kontroly filtrov.
-   - Rozpoznáva aj slovenské označenie výkonu „k“ v oficiálnych tabuľkách
-     a páry „kW (k)“ vrátane kompaktného zápisu „156 (213) kW (k)“.
-     Samostatný údaj v „k“ prevádza konzervatívne nadol na celé kW; priamy
-     údaj výrobcu v kW má vždy prednosť.
-   - Výkon zadaný v PS/hp možno bezpečne normalizovať na kW, ale výsledná
-     hodnota musí byť potvrdená aj v zdrojoch vybranej motorizácie.
-   - Pri kombinácii cena + výkon + sedadlá viaže finálne údaje na tú istú
-     potvrdenú motorizáciu; nepovoľuje miešanie údajov rôznych verzií.
-   - Sedadlá, kufor, spotreba, palivo, pohon a prevodovka sa overujú vo
-     vybranej motorizácii, nie naprieč celým modelovým radom.
-   - Opravný AI pokus dostane presný dôvod zlyhania a musí vrátiť konkrétnu
-     motorizáciu z dôkazov; neistá konfigurácia sa bezpečne odmietne.
-
-   ZMENY v60:
-   - Oficiálne aktuálne slovenské cenníky PDF môžu dokazovať technické
-     vlastnosti, ale nikdy samy osebe nepotvrdzujú aktuálnu predajnosť.
-   - Počet sedadiel sa získava aj zo živých slovenských produktových stránok,
-     nielen z výsledkov označených ako technické špecifikácie.
-   - Rozšírené rozpoznávanie zápisov 7-miestny, 7-miestna, 7-miestne,
-     7-seat, numberOfSeats, seat_count a variantov 5/7 či 5+2.
-   - Rozšírený prioritný zoznam o Kia Sorento, Škoda Kodiaq a Volkswagen
-     Tayron; každý kandidát naďalej musí prejsť živým overením.
-   - Pridané predbežné odfiltrovanie modelov, ktorých dostupné oficiálne
-     slovenské ceny sú celé nad rozpočtom alebo ktorých doložený výkon
-     nedosahuje požadované minimum.
-   - Rozšírené cielené vyhľadávanie slovenských konfigurátorov a cenníkov.
-   - Diagnostika zobrazí zdroje, z ktorých sa rozpoznal počet sedadiel.
-
-   ZMENY v59:
-   - Pri požiadavke na 7+ miestne SUV sa najprv preverí prioritný zoznam
-     aktuálnych európskych modelov s reálnymi viacmiestnymi konfiguráciami.
-   - Prioritné modely nie sú automaticky schválené: stále musia prejsť
-     živým dôkazom slovenskej ponuky a overením sedadiel/technických filtrov.
-   - Prázdna alebo neplatná AI dávka kandidátov už nezruší existujúcu frontu;
-     backend dokončí preverenie čakajúcich náhrad a vráti zrozumiteľný dôvod,
-     ak nie je možné bezpečne overiť tri autá.
-   - Rozšírené rozpoznávanie alternatív 5/7, 5, 7 a „5 alebo 7 miest“.
-   - Diagnostika oddeľuje zlyhanie generovania kandidátov od nedostatku
-     overiteľných modelov na slovenskom trhu.
-
-   ZMENY v58:
-   - Robustné získavanie počtu sedadiel z číselných, textových, rozsahových
-     a štruktúrovaných údajov (EN/SK/CZ); rozlišovanie 5/7 a 5+2 konfigurácie.
-   - Sedadlá sa overujú cez aktuálne technické zdroje, oficiálny európsky
-     zdroj alebo dva nezávislé dôveryhodné hosty.
-   - Kandidát bez dôkazu požadovaného počtu sedadiel sa vyradí ešte pred
-     finálnou AI odpoveďou; systém pokračuje hľadaním náhrady.
-   - Diagnostika uvádza potvrdené počty sedadiel a požadované minimum.
-
-   ZMENY v57:
-   - Prirodzený jazyk sa mení na skutočné tvrdé filtre (rozpočet, počet miest,
-     minimálny výkon a nemecký pôvod značky); textové zadanie sa už neignoruje.
-   - Technické vyhľadávanie cielene pokrýva motor, WLTP, sedadlá, kufor a rozmery;
-     na jedno vozidlo sa uchová až 8 technických zdrojov.
-   - Finálny AI prompt uprednostňuje technické stránky a vyberá faktovo husté
-     pasáže namiesto prvých 500 znakov stránky.
-   - Diagnostika uvádza konkrétne nevyplnené technické polia. Neoverené údaje
-     sa naďalej nesmú nahrádzať odhadmi.
-
-   ZMENY v53:
-   - Opravené predčasné ukončenie výberu: v52 končilo po 10 kandidátoch,
-     hoci v zásobníku zostávali ďalšie nepreverené alternatívy.
-   - Rozpočet preverenia kandidátov zvýšený z 10 na 24 (tri celé dávky) a
-     maximálny počet výberových cyklov zo 4 na 12; čakajúca fronta sa spracuje.
-   - Zachované prísne pravidlá dôkazu aktuálnej slovenskej ponuky; žiadne
-     neoverené vozidlo sa nepridá iba na dosiahnutie počtu troch.
-   - Cielené vyhľadávanie slovenskej ponuky používa rýchly štandardný režim;
-     rozšírené Tavily zostáva pre širšie európske katalógové vyhľadávanie.
-   - Rozšírená diagnostika o zostávajúci rozpočet, pokusy a nepreverenú frontu.
-
-   ZMENY v52:
-   - Tavily advanced search už nesťahuje celé raw_content pri každom výsledku;
-     používa relevantné snippets/chunks, čo znižuje latenciu požiadavky.
-   - Deep Tavily má vlastný timeout (14 s), basic Tavily vlastný timeout (9 s).
-   - Tavily má limit dvoch súbežných požiadaviek na jeden request.
-   - Pri prvom timeout-e sa Tavily pozastaví iba do konca aktuálneho requestu;
-     Serper pokračuje a ďalšie otázky sa zbytočne nezasekávajú na rovnakom timeoute.
-   - Timeout sa loguje ako TAVILY_TIMEOUT / HTTP 504, nie ako neznáma chyba.
-   - Po novom requeste sa Tavily automaticky skúsi znova; nejde o trvalé vypnutie.
-
-   ZMENY v50:
-   - Úspešne overené modely sa uchovávajú medzi pokusmi; ďalšie pokusy
-     dopĺňajú iba chýbajúce autá namiesto opätovného preverovania všetkých.
-   - Kandidát s nekanonickým názvom alebo duplicitou už nezahodí celý pokus.
-   - Zamietnuté modely sa v rámci jedného requestu znovu nepreverujú.
-   - Rozšírené až na štyri cielené pokusy; počet rešerší sa prispôsobuje
-     počtu chýbajúcich vozidiel a pridáva najviac jeden záložný kandidát.
-   - Opravené diagnostické počítanie aktuálnej slovenskej ponuky pre
-     explicitne vylúčené modely (napr. Volkswagen Tiguan Allspace).
-   - Timeout živého načítania sa loguje samostatne a s presnou dĺžkou.
-
-   ZMENY v49:
-   - Predĺžený timeout živého overovania oficiálnych stránok na 12 sekúnd.
-   - Paralelné overovanie troch oficiálnych stránok namiesto dvoch.
-   - Uvoľnenie timeoutov a zrušenie nečítaných HTTP body pri odmietnutí
-     redirectu, chybovej odpovedi alebo nevhodnom obsahu.
-   - Volkswagen Tiguan Allspace je explicitne odmietnutý ako nahradený
-     model; stará stránka nesmie potvrdiť jeho aktuálny predaj.
-
-   ZMENY v48:
-   - Aktuálny predaj na Slovensku sa potvrdzuje živou slovenskou stránkou presného modelu (aj pri URL so slugom modelu).
-   - Technické údaje sa validujú voči aktuálnym oficiálnym zdrojom; ceny iba voči slovenskému cenníku; miešanie motorov/výbav je zablokované.
-   - Fotografie musia zodpovedať modelovému roku alebo generácii.
-
-   ZMENY v47:
-   - Opravená chyba schémy: všetky textové polia finálneho vozidla
-     povoľujú null, ktorý GPT-OSS vrátil pri neoverenom priceSource.
-   - Znížený výstupný tokenový rozpočet a skrátené dôkazy v záverečnom
-     prompte, aby sa znížilo riziko Groq TPM limitu.
-   - Pri HTTP 429 sa už neopakuje zbytočný plain JSON request;
-     pokračuje sa ďalším Groq modelom.
-   - Odstránený známy nedostupný bezplatný Baidu slug z predvoleného
-     OpenRouter fallbacku a skrátený jeho timeout.
-
-   ZMENY v46:
-   - Pridaný tretí Groq fallback qwen/qwen3.8-27b, ktorý aktuálne
-     podporuje Structured Outputs podľa dokumentácie Groq.
-   - Pri probléme so schémou sa skúsi JSON Object a následne aj
-     obyčajný textový režim bez response_format; JSON sa vždy parsuje
-     a výsledná štruktúra sa ďalej kontroluje backendom.
-   - Pre GPT-OSS a Qwen sa nastaví nízka reasoning_effort, aby
-     krátke JSON úlohy nemíňali výstupný rozpočet na dlhé uvažovanie.
-   - Doplnené podrobnejšie diagnostické logy poskytovateľa, HTTP kódu,
-     finish_reason a bezpečne skrátenej ukážky odmietnutého výstupu.
-   - Nullable polia vo finálnej schéme používajú anyOf, nie pole type,
-     pre kompatibilitu so subsetom JSON Schema podporovaným Groq.
-   - OpenRouter má kratší samostatný timeout, aby jeho nečinné free
-     routovanie nezdržovalo celý Vercel request.
-
-   ZMENY v45 (zachované):
-   - Overovanie aktuálnej ponuky už nie je závislé iba od
-     krátkeho textového úryvku vyhľadávača.
-   - Pridané bezpečné načítanie oficiálnych európskych stránok
-     výrobcu (iba overené domény, HTTPS, bez externých redirectov).
-   - Rozšírené rozpoznávanie európskych domén, jazykových ciest
-     a lokálnych výrazov pre konfiguráciu/objednávanie.
-   - Vyhľadávanie modelov používa cielenejšie európske otázky
-     a pri neúspechu skúsi až tri sady kandidátov.
-   - Dôkazy o ukončení predaja majú prednosť pred starou
-     produktovou stránkou alebo starým cenníkom.
-   - Opravené zlyhania Groq JSON Schema: schéma kandidátov už
-     nepoužíva limity dĺžky poľa; presne tri vozidlá kontroluje backend.
-   - Pri chybe schémy sa použije JSON Object režim a následná kontrola dát.
-   - Presnejšie odmietanie nekanonických názvov typu „GLC 350 7-seat“.
-   - Pri live kontrole sa uprednostnia produktové stránky pred archívmi.
-   - Zachované API polia pre app.js v21, Supabase limit 5/deň,
-     refund pri neúspechu, Groq/OpenRouter, Serper/Tavily,
-     validácia technických údajov a filtrovanie fotografií.
-
-   Bezpečnostné pravidlo: ak sa aktuálna európska ponuka,
-   identita alebo konkrétny údaj nedá dostatočne doložiť,
-   backend ho neprezentuje ako overený.
-   ============================================================ */
-
+// CARMATCH AI v68.1-test. Unlimited only in test deployments.
 const DAILY_LIMIT = 5;
+const unlimited = ["preview", "development"].includes(process.env.VERCEL_ENV);
+const dailyLimit = unlimited ? null : DAILY_LIMIT;
 const MAX_QUERY_LENGTH = 1000;
 const MAX_FILTER_TEXT = 500;
 const MAX_SOURCES_PER_CAR = 12;
@@ -4500,7 +4172,7 @@ async function buildCars(input, state, prepared=[]) {
 export default async function handler(req, res) {
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, backendVersion: "v68.1" });
+    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v68.1-test" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -4512,7 +4184,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v68.1",
+    unlimited, dailyLimit, backendVersion: "v68.1-test",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -4554,7 +4226,7 @@ export default async function handler(req, res) {
     token = bearerToken(req);
     await verifyUser(token);
 
-    const quota = await consumeSearch(token);
+    const quota = unlimited ? {consumed:false, remaining:null} : await consumeSearch(token);
     consumed = quota.consumed;
     remaining = quota.remaining;
 
@@ -4564,8 +4236,8 @@ export default async function handler(req, res) {
       cars: result.cars,
       sources: result.sources,
       remaining,
-      dailyLimit: DAILY_LIMIT,
-      backendVersion: "v68.1",
+      
+      unlimited, dailyLimit, backendVersion: "v68.1-test",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
@@ -4618,7 +4290,7 @@ export default async function handler(req, res) {
       message,
       error: message,
       code,
-      backendVersion: "v68.1",
+      unlimited, dailyLimit, backendVersion: "v68.1-test",
       ...(interrupted ? {searchSummary:{researched:state.researched||0,
         stopReason:code,confirmed:state.confirmed||[]}} : {}),
       ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
