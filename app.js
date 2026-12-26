@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v25 • API v68
+// CARMATCH AI v26 • API v68.1
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -160,16 +160,21 @@
   }
 
   const number = n => n.toLocaleString("sk-SK", { maximumFractionDigits: 3 });
-  const unit = (value, suffix) => Number.isFinite(value) ? number(value) + suffix : "Neoverené";
-  function power(value) {
-    const match = String(value).match(/(\d+(?:[.,]\d+)?)\s*kW/i);
-    if (!match) return "Neoverené";
-    const kw = Number(match[1].replace(",","."));
-    return number(kw) + " kW / " + Math.round(kw * 1.34102209) + " HP" + (/systémový/i.test(value) ? " (systémový výkon)" : "");
+  function known(value) {
+    if(typeof value==="number")return Number.isFinite(value)&&value>0;
+    return typeof value==="string" && value.trim().length>0 &&
+      !/^(?:neoveren[éáýeay]|cena neoveren[áa]|unknown|null|undefined|n\/?a|[-–—])\.?$/i.test(value.trim());
+  }
+  const unit = (value,suffix)=>Number.isFinite(value)&&value>0?number(value)+suffix:null;
+  function power(value){
+    const m=String(value).match(/(\d+(?:[.,]\d+)?)\s*kW\b/i);
+    if(!m)return null;
+    const kw=Number(m[1].replace(",","."));
+    return kw>0?number(kw)+" kW / "+Math.round(kw/0.73549875)+" k":null;
   }
   function price(value) {
     const match = String(value).match(/^(od )?([\d .,]+)\s*€$/i);
-    if (!match) return value || "Cena neoverená";
+    if (!match) return null;
     let raw = match[2].replace(/\s/g,"");
     if(/^\d{1,3}(?:[.,]\d{3})+$/.test(raw))raw=raw.replace(/[.,]/g,"");
     else if(raw.includes(","))raw=raw.replace(/\./g,"").replace(",",".");
@@ -186,34 +191,62 @@
     const actions = node("div","card-actions");
     article.append(wrap,body);
     body.append(node("div","card-rank","Odporúčanie č. " + (index + 1)),node("h3","card-title",name));
-    const subtitle = [car.trim, car.body, car.generation, car.modelYear].filter(v => v && v !== "Neoverené");
+    const subtitle = [car.trim, car.body, car.generation, car.modelYear].filter(known);
     if (subtitle.length) body.append(node("div","card-subtitle",subtitle.join(" · ")));
-    const specs = node("div","spec-grid");
-    const seats = !car.seats && car.verifiedSeatOptions?.length > 1
-      ? car.verifiedSeatOptions.join(" / ") + " podľa verzie" : car.seats;
-    for (const [title,value] of [
-      ["Cena",price(car.price)], ["Výkon",power(car.power)], ["Spotreba WLTP",car.consumptionWltp],
-      ["Motor",car.engine], ["Sedadlá",seats], ["Kufor",unit(car.trunkLiters," l")],
-      ["Pohon",car.drivetrain], ["Palivo",car.fuel], ["Prevodovka",car.transmission],
-      ["Dĺžka",unit(car.lengthMm," mm")]
-    ]) {
-      const field = node("div","spec-item");
-      field.append(node("b","",title), node("span","",value || "Neoverené"));
-      specs.append(field);
+    const missing=[];
+    function grid(rows,track=false){
+      const grid=node("div","spec-grid");
+      for(const [title,value] of rows){
+        if(!known(value)){if(track)missing.push(title);continue;}
+        const field=node("div","spec-item");
+        field.append(node("b","",title), node("span","",String(value)));
+        grid.append(field);
+      }
+      return grid;
     }
-    body.append(specs);
-    if (car.trunkNote) body.append(node("div","card-reason","Kufor – "+car.trunkNote));
-    if (car.reason) body.append(node("div","card-reason",car.reason));
-    const columns = node("div","card-columns");
-    for (const [title,values] of [["Výhody",car.pros],["Nevýhody",car.cons]]) {
-      const block = node("div"), list = node("ul");
-      for (const value of values?.length ? values : ["Bez overených údajov."]) list.append(node("li","",value));
+    const seats=car.seats || (car.verifiedSeatOptions?.length ? car.verifiedSeatOptions.join(" / ")+" podľa verzie":null);
+    const system=car.powerType==="systémový"||/systémový/i.test(car.power);
+    const volume=car.trunkLiters??car.catalogueBootLiters;
+    const specs=grid([
+      ["Cena",price(car.price)], [system?"Systémový výkon":"Výkon",power(car.power)],
+      ["Spotreba WLTP",car.consumptionWltp], ["Motor",car.engine],
+      ["Sedadlá",seats], [car.trunkLabel||"Kufor",unit(volume," l")],
+      ["Pohon",car.drivetrain], ["Palivo",car.fuel],
+      ["Prevodovka",car.transmission],["Dĺžka",unit(car.lengthMm," mm")]
+    ],true);
+    if(specs.childElementCount)body.append(specs);
+    if(car.trunkNote)body.append(node("div","card-reason","Kufor – "+car.trunkNote));
+    const extra=grid([
+      [system?"Systémový krútiaci moment":"Krútiaci moment",unit(car.torqueNm," Nm")],
+      ["0 – 100 km/h",unit(car.sprint," s")],
+      ["Max. rýchlosť",unit(car.maxKmh," km/h")],["Rázvor",unit(car.wheelbaseMm," mm")],
+      ["Palivová nádrž",unit(car.tankL," l")],["Brzdený príves",unit(car.towKg," kg")],
+      ["Kufor po sklopení zadných radov",unit(car.foldedL," l")]
+    ]);
+    if(extra.childElementCount){
+      const panel=node("details");
+      panel.append(node("summary","","Ďalšie technické údaje"),extra);
+      body.append(panel);
+    }
+    if(known(car.reason))body.append(node("div","card-reason",car.reason));
+    const columns=node("div","card-columns");
+    for(const [title,values] of [["Výhody",car.pros],["Nevýhody",car.cons]]){
+      const items=Array.isArray(values)?values.filter(known):[];
+      if(!items.length) continue;
+      const block=node("div"), list=node("ul");
+      for(const v of items)list.append(node("li","",v));
       block.append(node("h4","",title),list);
       columns.append(block);
     }
-    const service = node("div","maintenance");
-    service.append(node("h4","","Údržba"),node("span","",car.maintenance || "Neoverené"));
-    body.append(columns,service,actions);
+    if(columns.childElementCount)body.append(columns);
+    if(known(car.maintenance)){
+      const service=node("div","maintenance");
+      service.append(node("h4","","Údržba"),node("span","",car.maintenance));
+      body.append(service);
+    }else missing.push("Údržba");
+    if(missing.length)body.append(node("div","card-reason","Pre túto verziu chýba potvrdenie týchto údajov – "+missing.join(", ")+"."));
+    body.append(actions);
+    link(actions,car.serviceUrl,"Servis výrobcu","card-action card-action-soft");
     link(actions,car.priceSource,"Oficiálna cena","card-action card-action-dark");
     link(actions,car.configurator,"Konfigurátor","card-action card-action-soft");
     if (car.officialUrl !== car.configurator) link(actions,car.officialUrl,"Výrobca","card-action card-action-soft");
