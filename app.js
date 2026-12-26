@@ -13,11 +13,31 @@
     $("status").textContent = message;
   }
 
+  let unlimited = false, modeKnown = false;
   function usage(n, limit = 5) {
+    modeKnown = true;
+    unlimited = limit === null;
+    if (unlimited) {
+      $("usageCount").textContent = "Testovací režim";
+      $("remainingSearches").textContent = "Bez denného limitu";
+      return;
+    }
     const known = Number.isInteger(n) && n >= 0 && n <= limit;
-    $("remainingSearches").textContent = known ? String(n) : "—";
+    $("remainingSearches").textContent = known ? "Zostáva " + n : "";
     $("usageCount").textContent = known ? (limit - n) + " / " + limit + " vyhľadávaní dnes" : "Denný limit " + limit + " vyhľadávaní";
   }
+
+  async function checkMode() {
+    try {
+      const url = new URL(config.apiEndpoint || "/api/search", location.href);
+      if (url.origin !== location.origin) return;
+      url.searchParams.set("health","1");
+      const res = await fetch(url,{cache:"no-store"});
+      const data = await res.json();
+      if (!modeKnown && res.ok && data.ok) usage(undefined,data.unlimited === true ? null : 5);
+    } catch { /* The next POST also reports the mode. */ }
+  }
+  checkMode();
 
   function payload() {
     const filters = {};
@@ -78,6 +98,7 @@
       const raw = await response.text();
       let data;
       try { data = JSON.parse(raw); } catch { data = null; }
+      if (data?.unlimited === true) usage(null,null);
       if (!response.ok) {
         if (response.status === 401 && data?.code === "invalid_token" && !attempt) continue;
         if (data?.code === "DAILY_LIMIT_REACHED") usage(0);
@@ -85,7 +106,7 @@
         const err=failure(data?.backendVersion && typeof data.message === "string" ? data.message : fallback);
         if (data?.searchSummary?.confirmed?.length) {
           err.publicMessage="Nepodarilo sa overiť tri rôzne autá podľa všetkých podmienok. " +
-            (data.refunded?"Vyhľadávanie sme ti vrátili.":"Vrátenie pokusu sa nepodarilo potvrdiť.");
+            (unlimited?"Skús upraviť filtre.":data.refunded?"Vyhľadávanie sme ti vrátili.":"Vrátenie pokusu sa nepodarilo potvrdiť.");
         }
         if (response.status===422 && data?.code==="FILTER_CANDIDATES_NOT_FOUND" && !input.compareCatalogues) {
           err.comparison=data.comparisonFilters;
@@ -291,7 +312,7 @@
         JSON.stringify(payload())!==original) return;
     proposed={original,filters};
     $("compareText").textContent="Nové porovnanie bez obmedzenia značky použije iba tieto filtre — SUV, 7 miest, do " +
-      number(filters.budget)+" €, od "+number(filters.power)+" kW. Ostatné textové želania sa neprenesú. Úspešný výber stojí 1 pokus.";
+      number(filters.budget)+" €, od "+number(filters.power)+" kW. Ostatné textové želania sa neprenesú." + (unlimited ? "" : " Úspešný výber stojí 1 pokus.");
     option.hidden=false;
   }
   form.addEventListener("input",resetOption);
@@ -322,7 +343,7 @@
     const notice = setTimeout(() => status("Overovanie stále prebieha. Môže trvať niekoľko minút."),15000);
     try {
       const timeout = new Promise((_,reject) => controller.signal.addEventListener("abort",
-        () => reject(failure("Čas vyhľadávania vypršal. Započítanie pokusu sa nepodarilo overiť.")), {once:true}));
+        () => reject(failure("Čas vyhľadávania vypršal.")), {once:true}));
       const data = await Promise.race([search(input,controller.signal),timeout]);
       if (JSON.stringify(payload())!==submitted) {
         usage(data.remaining,data.dailyLimit);
