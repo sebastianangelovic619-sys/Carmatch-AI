@@ -1,6 +1,6 @@
 "use strict";
 
-// CARMATCH AI v68.2-test. Unlimited only in test deployments.
+// CARMATCH AI v68.3-test. Unlimited only in test deployments.
 const DAILY_LIMIT = 5;
 const unlimited = ["preview", "development"].includes(process.env.VERCEL_ENV);
 const dailyLimit = unlimited ? null : DAILY_LIMIT;
@@ -246,6 +246,8 @@ function normalizeInput(body) {
   const inferred = inferNaturalLanguageFilters(naturalLanguage);
   const explicit = normalizeFilters(body.filters);
   const filters = { ...inferred, ...explicit };
+  const brand=namedPreference(naturalLanguage,filters);
+  if(brand)filters.brand=brand;
   if (!naturalLanguage && !Object.keys(filters).length) {
     throw new HttpError("Zadaj požiadavku alebo nastav aspoň jeden filter.", 400, "EMPTY_SEARCH");
   }
@@ -588,6 +590,7 @@ function buildGeneralQuery(input) {
   if (f.length) parts.push(`maximum length ${f.length} metres`);
   if (f.year) parts.push(`model year from ${f.year}`);
   if (f.avoid) parts.push(`exclude brands ${f.avoid}`);
+  if(f.brand)parts.push("only brand "+f.brand);
   if (f.brandOrigin === "Germany") parts.push("German car manufacturers only: Audi, BMW, Mercedes-Benz, Volkswagen, Porsche, Opel, smart, MINI");
   return parts.filter(Boolean).join("; ").slice(0, 1500);
 }
@@ -1977,7 +1980,58 @@ function canOfferComparison(f) {
   return f.body==="SUV" && f.seats===7 && f.budget>0 && f.power>0 &&
     Object.keys(f).every(k=>["body","seats","budget","power","brandOrigin"].includes(k));
 }
-async function catalogueComparison(input,state){
+// Both phases share the authenticated request, quota, provider state and deadline.
+function namedPreference(text,filters){
+  if(filters.brandOrigin)return "";
+  const matches=Object.keys(OFFICIAL_ROOTS).filter(b=>!brandIsAvoided(b,filters.avoid)&&
+    brandAliases(b).some(alias=>new RegExp("(?:^|\\b(?:znack[ayu]|preferujem|chcem|hladam|iba|len|od|auto|suv|kombi|sedan) )"+normalized(alias)+"\\b").test(normalized(text))));
+  return matches.length===1?matches[0]:"";
+}
+function preferredBrand(brand,f){
+  return (!f.brand || brandKey(canonicalizeBrand(brand))===f.brand) &&
+    (f.brandOrigin!=="Germany" || isGermanBrand(brand));
+}
+function broaden(input){
+  const {brandOrigin,brand,...filters}=input.filters;
+  let q=input.naturalLanguage;
+  if(brandOrigin==="Germany")q=q.replace(/\b(?:iba\s+|len\s+)?(?:nemeck\S*?\s+znač(?:ka|ku|ky|iek|kou)|nemeck\S*?\s+znac(?:ka|ku|ky|iek|kou)|german brands?|made in germany)(?!\p{L})/giu," ");
+  if(brand){
+    const aliases=brandAliases(brand).map(a=>a.replace(/[- ]/g,"[- ]")).join("|");
+    q=q.replace(new RegExp("(?<![\\p{L}\\d])(?:(?:iba|len|značky|značka|značku|znacky|znacka|znacku|preferujem|od) +)?(?:"+aliases+")(?![\\p{L}\\d])","giu")," ");
+  }
+  return {filters,naturalLanguage:cleanString(q,MAX_QUERY_LENGTH)};
+}
+function simpleCatalogueRequest(input){
+  const f=input.filters;
+  if(f.body!=="SUV"||f.seats!==7||f.style)return false;
+  const text=normalized(input.naturalLanguage).replace(/(\d)(kw|k|eur)\b/g,"$1 $2");
+  return !text || text.split(" ").every(w=>/^(?:\d+|suv|miestne|miestny|miest|osob|sedadiel|do|eur|k|tisic|nad|kw|aspon|od|s|a|pre|vykon|vykonom|chcem|hladam|rodinne|nove|auto|pohodlnym|interierom|pohodlny|interier)$/.test(w));
+}
+async function searchWithAlternatives(input,state){
+  const f=input.filters;
+  if(f.brandOrigin!=="Germany"&&!f.brand)return buildCars(input,state);
+  try {return await buildCars(input,state);}
+  catch(error){
+    if(!["FILTER_CANDIDATES_NOT_FOUND","CURRENT_EU_MODELS_NOT_VERIFIED","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","FINAL_FILTER_VALIDATION_FAILED"].includes(error.code))throw error;
+    assertRequestBudget(state,"alternative_brands");
+    const wider=broaden(input);
+    const saved=[...(state.preferredEntries?.values()||[])].filter(e=>e.car);
+    console.info("CARMATCH AI: automatic brand expansion",{reason:error.code,retained:saved.map(e=>e.car.name),filters:wider.filters});
+    const result=simpleCatalogueRequest(wider)
+      ? await catalogueComparison(wider,state,saved,f)
+      : await buildCars(wider,state,saved);
+    validateFilters(result.cars,wider.filters);
+    const cars=result.cars.map(car=>({...car,alternativeBrand:!preferredBrand(car.brand,f)}))
+      .sort((a,b)=>Number(a.alternativeBrand)-Number(b.alternativeBrand));
+    const expanded=cars.some(c=>c.alternativeBrand);
+    const comfort=/pohodln\w* interier/.test(normalized(wider.naturalLanguage));
+    return {...result,cars,expanded,warning:expanded?
+      "Nepodarilo sa overiť tri autá pôvodného výberu, preto sme doplnili aj iné značky. Ostatné filtre zostali zachované."+
+      (comfort?" Pohodlie interiéru sa nepodarilo objektívne overiť.":""):null};
+  }
+}
+
+async function catalogueComparison(input,state,saved=[],preferred=null){
   const f=input.filters; state.filters=f;
   const vw=async()=>{
     const candidate={brand:"Volkswagen",model:"Tayron"};
@@ -2006,6 +2060,15 @@ async function catalogueComparison(input,state){
     }
     return {candidate:{brand:car.brand,model:car.model},sources,car};
   });
+  if(preferred){
+    entries.sort((a,b)=>Number(preferredBrand(b.car.brand,preferred))-Number(preferredBrand(a.car.brand,preferred)));
+    const unique=new Map();
+    for(const entry of [...saved,...entries]){
+      const key=normalized(entry.car.brand+" "+entry.car.model);
+      if(!unique.has(key))unique.set(key,entry);
+    }
+    entries.splice(0,entries.length,...unique.values());
+  }
   if(entries.length<3 && !((GROQ_API_KEY||OPENROUTER_API_KEY)&&(SERPER_API_KEY||TAVILY_API_KEY))){
     throw new HttpError("Nepodarilo sa overiť tri rôzne vozidlá.",422,"FILTER_NOT_VERIFIED");
   }
@@ -3460,8 +3523,8 @@ function validateFilters(cars, filters) {
         { car: car.name, field: "price", verifiedPriceEUR: amount, maximumBudgetEUR: filters.budget }
       );
     }
-    if (filters.brandOrigin === "Germany" && !isGermanBrand(car.brand)) {
-      throw new HttpError(`${car.name}: značka nespĺňa požiadavku na nemeckého výrobcu.`, 502, "FILTER_NOT_VERIFIED");
+    if(!preferredBrand(car.brand,filters)){
+      throw new HttpError(`${car.name}: značka nespĺňa požiadavku.`, 502, "FILTER_NOT_VERIFIED");
     }
     if (filters.avoid && brandIsAvoided(car.brand, filters.avoid)) {
       throw new HttpError(`${car.name}: značka je uvedená medzi značkami, ktorým sa chceš vyhnúť.`, 502, "FILTER_NOT_VERIFIED");
@@ -3860,6 +3923,7 @@ async function buildCars(input, state, prepared=[]) {
   const rejectedKeys = new Set();
   const candidateKeys = new Set();
   const verifiedByKey = new Map();
+  if(input.filters.brand||input.filters.brandOrigin==="Germany")state.preferredEntries=verifiedByKey;
   for(const entry of prepared){
     const key=normalized(entry.car.name);
     verifiedByKey.set(key,entry);
@@ -3869,7 +3933,7 @@ async function buildCars(input, state, prepared=[]) {
   let researchedCandidateCount = 0;
   let attemptsUsed = 0;
   let consecutiveEmptyCandidateBatches = 0;
-  const prioritySeeds = priorityCandidateSeeds(input);
+  const prioritySeeds = priorityCandidateSeeds(input).filter(c=>preferredBrand(c.brand,input.filters));
   for (const candidate of prioritySeeds) {
     const key = normalized(`${candidate.brand} ${candidate.model}`);
     if (candidateKeys.has(key)) continue;
@@ -3931,9 +3995,9 @@ async function buildCars(input, state, prepared=[]) {
 
         const candidate = { brand, model };
         const key = normalized(`${brand} ${model}`);
-        if (input.filters.brandOrigin === "Germany" && !isGermanBrand(brand)) {
-          addRejected(candidate, "non_german_brand");
-          invalidNames.push({ index: index + 1, car: `${brand} ${model}`, reason: "non_german_brand" });
+        if (!preferredBrand(brand,input.filters)) {
+          addRejected(candidate, "outside_brand_preference");
+          invalidNames.push({ index: index + 1, car: `${brand} ${model}`, reason: "outside_brand_preference" });
           continue;
         }
         if (input.filters.avoid && brandIsAvoided(brand,input.filters.avoid)) {
@@ -4220,7 +4284,16 @@ async function buildCars(input, state, prepared=[]) {
             (Array.isArray(item[key]) ? item[key].length > 0 : cleanString(item[key]).length > 0)))) {
         throw new HttpError("AI nevrátila všetky tri pevne priradené dátové bloky vozidiel.", 502, "INVALID_CAR_RESULTS");
       }
-      const attemptCars = rawSlots.map((raw, index) => verifiedEntries[index].car?fromList(index):normalizeCar(raw, candidates[index], assignedModelSources[index], input.filters));
+      const attemptCars = rawSlots.map((raw,index)=>{
+        const entry=verifiedEntries[index];
+        if(entry.car)return fromList(index);
+        const car=normalizeCar(raw,candidates[index],assignedModelSources[index],input.filters);
+        if(state.preferredEntries===verifiedByKey){
+          validateFilters([car],input.filters);
+          if(car.priceSource && car.officialUrl && car.engine && car.engine!=="Neoverené")entry.car=car;
+        }
+        return car;
+      });
       if (new Set(attemptCars.map(car => normalized(`${car.brand} ${car.model}`))).size !== 3) {
         throw new HttpError("Výsledok obsahuje duplicitné modely.", 502, "DUPLICATE_CARS");
       }
@@ -4305,7 +4378,7 @@ async function buildCars(input, state, prepared=[]) {
 export default async function handler(req, res) {
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v68.2-test" });
+    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v68.3-test" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -4317,7 +4390,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    unlimited, dailyLimit, backendVersion: "v68.2-test",
+    unlimited, dailyLimit, backendVersion: "v68.3-test",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -4337,7 +4410,7 @@ export default async function handler(req, res) {
       canOfferComparison(input.filters) && !/[<>≤≥]/.test(input.naturalLanguage) &&
       /^(?:\d+|suv|miestne|miestny|miest|osob|sedadiel|do|eur|k|tisic|nad|kw|aspon|od|s|a|pre|vykon|vykonom|chcem|hladam|rodinne|nove|auto)(?: (?:\d+|suv|miestne|miestny|miest|osob|sedadiel|do|eur|k|tisic|nad|kw|aspon|od|s|a|pre|vykon|vykonom|chcem|hladam|rodinne|nove|auto))*$/.test(normalized(input.naturalLanguage))
     ));
-    const usePool=compare || (simpleText && !input.filters.brandOrigin && input.filters.seats===7 && input.filters.body==="SUV" && !input.filters.style);
+    const usePool=compare || (simpleText && !input.filters.brandOrigin && !input.filters.brand && input.filters.seats===7 && input.filters.body==="SUV" && !input.filters.style);
     if (compare && (!canOfferComparison(input.filters)||input.filters.brandOrigin||input.naturalLanguage)) {
       throw new HttpError("Skontroluj filtre porovnania.",400,"INVALID_COMPARISON");
     }
@@ -4363,19 +4436,20 @@ export default async function handler(req, res) {
     consumed = quota.consumed;
     remaining = quota.remaining;
 
-    const result = usePool ? await catalogueComparison(input,state) : await buildCars(input, state);
+    const result = usePool ? await catalogueComparison(input,state) : await searchWithAlternatives(input,state);
 
     return json(res, 200, {
       cars: result.cars,
       sources: result.sources,
       remaining,
       
-      unlimited, dailyLimit, backendVersion: "v68.2-test",
-      warning: null,
+      unlimited, dailyLimit, backendVersion: "v68.3-test",
+      expandedBrands:result.expanded===true,
+      warning: result.warning||null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v68.2 backend error:", {
+    console.error("CARMATCH AI v68.3 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -4423,12 +4497,10 @@ export default async function handler(req, res) {
       message,
       error: message,
       code,
-      unlimited, dailyLimit, backendVersion: "v68.2-test",
+      unlimited, dailyLimit, backendVersion: "v68.3-test",
       ...(interrupted ? {searchSummary:{researched:state.researched||0,
         stopReason:code,confirmed:state.confirmed||[]}} : {}),
       ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
-        comparisonFilters:state.filters?.brandOrigin==="Germany" && canOfferComparison(state.filters)
-          ? {budget:state.filters.budget,power:state.filters.power,seats:7,body:"SUV"}:undefined,
         searchSummary:{researched:error.details?.researchedCandidates,
           stopReason:error.details?.stopReason,confirmed:error.details?.confirmed||[]}
       } : {}),
@@ -4437,4 +4509,4 @@ export default async function handler(req, res) {
     });
   }
 }
-// END CARMATCH AI v68.2
+// END CARMATCH AI v68.3
