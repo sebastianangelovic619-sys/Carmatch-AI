@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v67.6
+   CARMATCH AI — BACKEND v67.7
    Kompatibilita: frontend app.js v23
    Endpoint: POST /api/search
    package.json: { "type": "module" }
@@ -58,6 +58,8 @@
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
 
+   ZMENY v67.7:
+   - Front pred AI, krátky odklad pri HTTP 429 a zachovanie doložených údajov.
    ZMENY v67.6:
    - Obmedzenie HTTP 403 a prehľad neúplnej rešerše.
    ZMENY v67.5:
@@ -1284,6 +1286,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
       error.provider = provider;
       error.model = model;
       error.requestMode = mode;
+      error.retryAfter = response.headers?.get("retry-after");
       error.failedGeneration = cleanString(
         errorObject.failed_generation || errorObject.failedGeneration || data?.failed_generation || data?.failedGeneration || "",
         1200
@@ -1404,6 +1407,30 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 }
 
 
+function retryDelayMs(error) {
+  const hint = String(error.retryAfter || "").trim();
+  if (hint && /^\d+(?:\.\d+)?$/.test(hint)) return Math.ceil(+hint*1000);
+  if (hint && Number.isFinite(Date.parse(hint))) return Math.max(0,Date.parse(hint)-Date.now());
+  const m = String(error.message).match(/try again in\s*(\d+(?:\.\d+)?)\s*(ms|s)\b/i);
+  return m ? Math.ceil(+m[1]*(m[2].toLowerCase()==="ms"?1:1000)) : null;
+}
+
+async function groqWithRetry(model,prompt,maxTokens,schema,schemaName,state) {
+  const send = () => callChat("groq",GROQ_API_KEY,model,prompt,maxTokens,schema,schemaName,state);
+  try { return await send(); }
+  catch (error) {
+    if (error.statusCode!==429 || !state) throw error;
+    const wait = retryDelayMs(error);
+    const used = state.retryWaitMs || 0;
+    if (wait===null || wait>5000 || used+wait+150>6500 ||
+        remainingRequestMs(state)<=REQUEST_SAFETY_BUFFER_MS+AI_TIMEOUT_MS+wait+150) throw error;
+    state.retryWaitMs=used+wait+150;
+    console.info("CARMATCH AI: short rate limit retry",{model,waitMs:wait+150});
+    await new Promise(resolve=>setTimeout(resolve,wait+150));
+    return send();
+  }
+}
+
 async function generateAI(prompt, options = {}) {
   const maxTokens = Math.max(300, Math.min(MAX_AI_OUTPUT_TOKENS, Number(options.maxOutputTokens) || 1700));
   const schema = options.schema || CANDIDATE_SCHEMA;
@@ -1424,7 +1451,7 @@ async function generateAI(prompt, options = {}) {
         continue;
       }
       try {
-        const result = await callChat("groq", GROQ_API_KEY, model, prompt, maxTokens, schema, schemaName, options.state || null);
+        const result = await groqWithRetry(model,prompt,maxTokens,schema,schemaName,options.state);
         console.info("CARMATCH AI: model accepted", { provider: "groq", model });
         return result;
       } catch (error) {
@@ -1904,7 +1931,9 @@ function candidatePrompt(
   batchSize = CANDIDATE_BATCH_SIZE
 ) {
   const year = new Date().getUTCFullYear();
-  const evidence = generalSources.map(source => `${source.title}\n${source.snippet}\n${source.url}`).join("\n\n");
+  const evidence = generalSources.slice(0,4).map(source =>
+    [sourceHost(source),cleanString(source.title,100),cleanString(source.snippet,160)].join(" ")
+  ).join("\n");
   const verifiedNames = verifiedCandidates.map(car => `${car.brand} ${car.model}`);
   const queuedNames = queuedCandidates.map(car => `${car.brand} ${car.model}`);
   const excluded = [...new Set([...verifiedNames, ...queuedNames, ...rejected])];
@@ -3740,17 +3769,14 @@ async function buildCars(input, state) {
     attemptsUsed = attempt + 1;
 
     const needed = 3 - verifiedByKey.size;
-    const desiredQueueSize = Math.min(CANDIDATE_BATCH_SIZE, needed + 1);
-
-    // Keep a queue of fresh alternatives. Generate a new batch only when the
-    // remaining queue cannot cover the missing slots plus one backup.
-    if (candidateQueue.length < desiredQueueSize) {
+    // Existing candidates need no further proposal call.
+    if (!candidateQueue.length) {
       const lockedCandidates = [...verifiedByKey.values()].map(item => item.candidate);
       const queuedCandidates = [...candidateQueue];
       const proposedResult = await generateAI(
         candidatePrompt(input, generalSources, rejected, lockedCandidates, queuedCandidates, CANDIDATE_BATCH_SIZE),
         {
-          maxOutputTokens: 1400,
+          maxOutputTokens: 480,
           schema: CANDIDATE_SCHEMA,
           schemaName: `carmatch_candidates_v67_${attempt + 1}`,
           state
@@ -3853,6 +3879,7 @@ async function buildCars(input, state) {
 
     if (toResearch.length) {
       researchedCandidateCount += toResearch.length;
+      state.researched=researchedCandidateCount;
       const research = await collectModelSources(toResearch, generalSources.length + 1, state);
       for (let index = 0; index < toResearch.length; index++) {
         const candidate = toResearch[index];
@@ -3869,7 +3896,7 @@ async function buildCars(input, state) {
           const candidateSeatSources = [...new Map([...candidateTechnicalSources, ...candidateMarketSources]
             .map(source => [source.url, source])).values()];
           const candidateSeats = input.filters.seats
-            ? verifiedSeatCounts(candidate.brand, candidateSeatSources)
+            ? verifiedSeatCounts(candidate.brand, rows.some(s=>s.documentRow) ? rows.filter(s=>s.documentRow) : candidateSeatSources)
             : [];
           const documentSource=rows.find(source=>source.documentRow);
           if (brandKey(candidate.brand)==="volkswagen" && normalized(candidate.model)==="tayron" && input.filters.seats===7 && !documentSource) {
@@ -3931,6 +3958,14 @@ async function buildCars(input, state) {
             continue;
           }
           if (!verifiedByKey.has(key) && verifiedByKey.size < 3) {
+            if (documentSource) {
+              const car=normalizeCar({},candidate,rows,input.filters);
+              validateFilters([car],input.filters);
+              if (car.priceSource && car.currentModelVerified) {
+                (state.confirmed ??= []).push({name:car.name,seats:car.seats,power:car.power,
+                  priceEUR:parseNumeric(car.price),priceSource:car.priceSource});
+              }
+            }
             verifiedByKey.set(key, { candidate, sources: rows });
             console.info("CARMATCH AI: candidate retained as verified", {
               car: `${candidate.brand} ${candidate.model}`,
@@ -3973,22 +4008,7 @@ async function buildCars(input, state) {
 
   const verifiedEntries = [...verifiedByKey.values()].slice(0, 3);
   if (verifiedEntries.length !== 3) {
-    // Only document-backed configurations that also pass the final
-    // filter checks can appear in the explanation of an incomplete search.
-    const confirmed = [];
-    for (const {candidate,sources} of verifiedEntries) {
-      if (!sources.some(s=>s.documentRow)) continue;
-      try {
-        const car = normalizeCar({},candidate,sources,input.filters);
-        validateFilters([car],input.filters);
-        if (car.priceSource && car.currentModelVerified) {
-          confirmed.push({name:car.name, seats:car.seats, power:car.power,
-            priceEUR:parseNumeric(car.price), priceSource:car.priceSource});
-        }
-      } catch (error) {
-        console.warn("CARMATCH AI: incomplete search validation",error?.code||"VALIDATION_ERROR");
-      }
-    }
+    const confirmed=state.confirmed||[];
     const filterSpecificMessage = input.filters.seats
       ? ` s aspoň ${input.filters.seats} potvrdenými sedadlami`
       : "";
@@ -4142,7 +4162,7 @@ async function buildCars(input, state) {
 export default async function handler(req, res) {
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, backendVersion: "v67.6" });
+    return json(res, 200, { ok: true, backendVersion: "v67.7" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -4154,7 +4174,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v67.6",
+    backendVersion: "v67.7",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -4164,8 +4184,8 @@ export default async function handler(req, res) {
     environment: cleanString(process.env.VERCEL_ENV || "unknown", 30)
   });
 
+  const state = createSearchState();
   try {
-    const state = createSearchState();
     const input = normalizeInput(parseBody(req.body));
     console.info("CARMATCH AI: normalized user requirements", {
       filters: input.filters,
@@ -4196,12 +4216,12 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v67.6",
+      backendVersion: "v67.7",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v67.6 backend error:", {
+    console.error("CARMATCH AI v67.7 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -4236,12 +4256,21 @@ export default async function handler(req, res) {
       message=notes.join(" ");
     }
     else if (verification) message = "Nepodarilo sa overiť tri autá podľa tvojich požiadaviek. Skús upraviť filtre alebo vyhľadať znova neskôr.";
+    const interrupted = ["AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","WEB_SEARCH_UNAVAILABLE"].includes(code);
+    if (code==="AI_UNAVAILABLE") message="Služba AI nedokončila výber. Skús to o chvíľu znova.";
+    if (interrupted && state.confirmed?.length) {
+      message += " Pred prerušením sme overili " + state.confirmed.map(car=>
+        `${car.name} (${car.seats} miest, ${car.power}, ${new Intl.NumberFormat("sk-SK").format(car.priceEUR)} €)`
+      ).join(", ") + ".";
+    }
     if (consumed) message += refund.refunded ? " Vyhľadávanie sme ti vrátili." : " Vrátenie vyhľadávania sa nepodarilo potvrdiť.";
     return json(res, status, {
       message,
       error: message,
       code,
-      backendVersion: "v67.6",
+      backendVersion: "v67.7",
+      ...(interrupted ? {searchSummary:{researched:state.researched||0,
+        stopReason:code,confirmed:state.confirmed||[]}} : {}),
       ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
         searchSummary:{researched:error.details?.researchedCandidates,
           stopReason:error.details?.stopReason,confirmed:error.details?.confirmed||[]}
@@ -4251,4 +4280,4 @@ export default async function handler(req, res) {
     });
   }
 }
-// END CARMATCH AI v67.6
+// END CARMATCH AI v67.7
