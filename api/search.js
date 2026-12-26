@@ -2482,7 +2482,102 @@ async function collectModelSources(candidates, firstId, searchState) {
         return proof(b) - proof(a);
       })
       .slice(0, MARKET_SOURCES_PER_CAR);
-    const verifiedOffer = hasCurrentSlovakEvidence(candidate, enrichfunction promptEvidenceSnippet(value, maxLength = MAX_FINAL_AI_SNIPPET_CHARS) {
+    const verifiedOffer = hasCurrentSlovakEvidence(candidate, enrichedOfferSources);
+
+    if (!verifiedOffer) {
+      console.info("CARMATCH AI: model evidence", {
+        car: `${candidate.brand} ${candidate.model}`,
+        queries: offerQueries.length,
+        potentialQueries: queries.length,
+        technicalQueriesSkipped: true,
+        acceptedSources: offerSelected.length,
+        blockedByModelRule: isKnownReplacedModel(candidate),
+        officialSlovakCurrentEvidence: false,
+        currentOfferSources: offerSelected.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model)).length,
+        discontinuedSources: offerSelected.filter(source => isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`)).length,
+        officialLivePages: offerSelected.filter(source => source.liveVerified).length
+      });
+      return offerSelected;
+    }
+
+    // Stage 2: only for a model whose current Slovak offer has passed, collect
+    // generation and technical data. Existing live-checked offer pages are not
+    // fetched a second time.
+    const technicalGroups = await runQueries(technicalQueries);
+    const existingUrls = new Set(enrichedOfferSources.map(source => source.url));
+    const trustedTechnicalSources = prepareTrusted(technicalGroups)
+      .filter(source => !existingUrls.has(source.url));
+    // Official European spec/product pages are live-checked too. A German or
+    // French manufacturer page can support technical facts, but never proves
+    // that the car is currently offered in Slovakia.
+    const enrichedTechnicalSources = await enrichOfficialSources(candidate, trustedTechnicalSources, { requireSlovak: false, state: searchState });
+
+    const combinedByUrl = new Map();
+    for (const source of [...enrichedOfferSources, ...enrichedTechnicalSources]) {
+      if (!source?.url) continue;
+      const previous = combinedByUrl.get(source.url);
+      if (!previous || (source.liveVerified === true && previous.liveVerified !== true) ||
+          ((source.snippet || "").length > (previous.snippet || "").length && previous.liveVerified !== true)) {
+        combinedByUrl.set(source.url, source);
+      }
+    }
+
+    const allCombined = [...combinedByUrl.values()];
+    const selectedByUrl = new Map();
+    for (const source of offerSelected) selectedByUrl.set(source.url, source);
+
+    const technicalSelected = allCombined
+      .filter(source => !selectedByUrl.has(source.url))
+      .sort((a, b) => technicalSourceScore(candidate, b) - technicalSourceScore(candidate, a))
+      .slice(0, TECHNICAL_SOURCES_PER_CAR);
+    for (const source of technicalSelected) selectedByUrl.set(source.url, source);
+
+    // If fewer technical documents were found, fill remaining slots with
+    // additional relevant offer/model sources without removing the proven offer.
+    const remainingSources = allCombined
+      .filter(source => !selectedByUrl.has(source.url))
+      .sort((a, b) => sourceScore(candidate, b) - sourceScore(candidate, a));
+    for (const source of remainingSources) {
+      if (selectedByUrl.size >= MAX_SOURCES_PER_CAR) break;
+      selectedByUrl.set(source.url, source);
+    }
+
+    const doc = await tayronDocument(candidate,enrichedOfferSources,searchState);
+    const selected = [...(doc?[doc]:[]), ...[...selectedByUrl.values()].filter(x=>x.url!==doc?.url)].slice(0, MAX_SOURCES_PER_CAR);
+    const qualifyingOfferSources = selected.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model));
+    const hasOfficialSlovakOffer = hasCurrentSlovakEvidence(candidate, selected);
+
+    console.info("CARMATCH AI: model evidence", {
+      car: `${candidate.brand} ${candidate.model}`,
+      queries: queries.length,
+      potentialQueries: queries.length,
+      technicalQueriesSkipped: false,
+      acceptedSources: selected.length,
+      blockedByModelRule: isKnownReplacedModel(candidate),
+      officialSlovakCurrentEvidence: hasOfficialSlovakOffer,
+      currentOfferSources: qualifyingOfferSources.length,
+      discontinuedSources: selected.filter(source => isExplicitModelUnavailable(`${source.title || ""} ${source.snippet || ""}`)).length,
+      officialLivePages: selected.filter(source => source.liveVerified).length
+    });
+
+    return selected;
+  });
+
+  const all = [];
+  const perCar = [];
+  let nextId = firstId;
+  for (const rows of results) {
+    const assigned = assignSourceIds(rows, nextId, MAX_SOURCES_PER_CAR);
+    perCar.push(assigned);
+    all.push(...assigned);
+    nextId += assigned.length;
+  }
+  return { all: all.slice(0, MAX_TOTAL_SOURCES), perCar };
+}
+
+/* ---------------------------- FINAL AI PROMPT ---------------------------- */
+
+function promptEvidenceSnippet(value, maxLength = MAX_FINAL_AI_SNIPPET_CHARS) {
   const raw = cleanString(value, MAX_SOURCE_SNIPPET);
   if (!raw) return "";
   const segments = raw.split(/\s*[|;]\s*|(?<=[.!?])\s+/).map(item => cleanString(item, 700)).filter(Boolean);
