@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v26 • API v68.1
+// CARMATCH AI v27 • API v68.3
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -108,9 +108,6 @@
           err.publicMessage="Nepodarilo sa overiť tri rôzne autá podľa všetkých podmienok. " +
             (unlimited?"Skús upraviť filtre.":data.refunded?"Vyhľadávanie sme ti vrátili.":"Vrátenie pokusu sa nepodarilo potvrdiť.");
         }
-        if (response.status===422 && data?.code==="FILTER_CANDIDATES_NOT_FOUND" && !input.compareCatalogues) {
-          err.comparison=data.comparisonFilters;
-        }
         throw err;
       }
       if (!Array.isArray(data?.cars) || data.cars.length !== 3 ||
@@ -212,6 +209,7 @@
     const actions = node("div","card-actions");
     article.append(wrap,body);
     body.append(node("div","card-rank","Odporúčanie č. " + (index + 1)),node("h3","card-title",name));
+    if(car.alternativeBrand)body.append(node("div","card-subtitle","Alternatíva inej značky"));
     const subtitle = [car.trim, car.body, car.generation, car.modelYear].filter(known);
     if (subtitle.length) body.append(node("div","card-subtitle",subtitle.join(" · ")));
     const missing=[];
@@ -299,30 +297,6 @@
     } catch {}
   }
 
-  const option=$("compareOption");
-  const compareButton=$("compareButton");
-  let proposed=null;
-  function resetOption() {
-    proposed=null;
-    if(option)option.hidden=true;
-  }
-  function showOption(filters,original) {
-    if (!option || !compareButton || !$("compareText") || !filters || filters.seats!==7 || filters.body!=="SUV" ||
-        !Number.isFinite(filters.power) || !Number.isFinite(filters.budget) ||
-        JSON.stringify(payload())!==original) return;
-    proposed={original,filters};
-    $("compareText").textContent="Nové porovnanie bez obmedzenia značky použije iba tieto filtre — SUV, 7 miest, do " +
-      number(filters.budget)+" €, od "+number(filters.power)+" kW. Ostatné textové želania sa neprenesú." + (unlimited ? "" : " Úspešný výber stojí 1 pokus.");
-    option.hidden=false;
-  }
-  form.addEventListener("input",resetOption);
-  form.addEventListener("change",resetOption);
-  document.querySelectorAll(".example-chip").forEach(chip=>chip.addEventListener("click",resetOption));
-  compareButton?.addEventListener("click",()=>{
-    if (!proposed || JSON.stringify(payload())!==proposed.original) return resetOption();
-    executeSearch({filters:proposed.filters,compareCatalogues:true});
-  });
-
   async function findCars() {
     if (busy) return;
     const input=payload();
@@ -330,7 +304,7 @@
   }
   async function executeSearch(input) {
     if (busy) return;
-    resetOption();
+
     const submitted=JSON.stringify(payload());
     busy = button.disabled = true;
     label.textContent = "Vyhľadávam…";
@@ -355,12 +329,12 @@
       usage(data.remaining,data.dailyLimit);
       section.hidden = false;
       $("resultsCount").textContent = "3 odporúčania";
-      $("resultsTitle").textContent=input.compareCatalogues?"SUV rôznych značiek":"Autá pre teba";
-      status(input.compareCatalogues?"Overené tri sedemmiestne SUV bez obmedzenia pôvodu značky.":"Hotovo. Našli sme tri autá.", "success");
+      $("resultsTitle").textContent=data.expandedBrands?"Výber doplnený o ďalšie značky":"Autá pre teba";
+      status(data.warning || "Hotovo. Našli sme tri autá.", "success");
       section.scrollIntoView({ behavior: "smooth", block: "start" });
       feedback();
     } catch (error) {
-      showOption(error.comparison,JSON.stringify(input));
+
       status(error.publicMessage || "Vyhľadávanie sa nepodarilo dokončiť. Skontroluj pripojenie a skús to znova.", "error");
     } finally {
       clearTimeout(timer);
