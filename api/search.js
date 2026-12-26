@@ -1,8 +1,8 @@
 "use strict";
 
 /* ============================================================
-   CARMATCH AI — BACKEND v67.8
-   Kompatibilita: frontend app.js v24
+   CARMATCH AI — BACKEND v68
+   Kompatibilita: frontend app.js v25
    Endpoint: POST /api/search
    package.json: { "type": "module" }
 
@@ -58,6 +58,10 @@
    - Zachovaná prísna ochrana: cena iba z oficiálneho slovenského zdroja;
      dostupnosť iba z overenej živej slovenskej produktovej stránky.
 
+   ZMENY v68:
+   - Výber podľa overených cenníkov, doplnenie cez bežné vyhľadávanie.
+   - Overenie cien, sedadiel, konfigurátorov a údajov o údržbe.
+   - Vyhľadanie fotografií podľa výbavy, označenie ilustrácií.
    ZMENY v67.8:
    - Priame overenie cenníka a ukončenie opakovaných prázdnych dávok.
    ZMENY v67.7:
@@ -2076,7 +2080,7 @@ function datedList(text) {
   requireFact(age>=0 && age<180*86400000 && new Date(date).getUTCDate()===+m[1],"effective date outside window");
 }
 async function readList(url,state){
-  const bytes=await catalogueBytes(url,state,6000000,true);
+  const bytes=await catalogueBytes(url,state,9000000,true);
   const {extractText}=await import("unpdf");
   const {text}=await extractText(bytes);
   return text.join("\n");
@@ -2103,13 +2107,16 @@ async function rsVariant(state){
     /Údaje pre 7-miestnu verziu/.test(spec),"RS seat or identity mismatch");
   const base=priceRow(list,/2\.0 TSI 195 kW \(265 k\)\s*\.\s*Benzín\s*\.\s*7° AP DSG\s*\.\s*4x4\s*\. Základná cena \. (\d{2} \d{3}) \./g);
   const extra=priceRow(list,/^Tretí rad sedadiel, medzipodlaha v batožinovom priestore PZA (\d{3,4})$/gm);
+  rememberPage(state,rsHome,html);
+  const maintenance=/Premenlivý servisný interval s výmenou oleja až 30 000 km alebo\s+každé 2 roky/.test(list)
+    ?"Premenlivý interval výmeny oleja až 30 000 km alebo 2 roky. Riaď sa ukazovateľom vozidla.":null;
   const length=spec.match(/Dĺžka\/šírka\/výška \(mm\) (\d \d{3})\//);
   const trunk=spec.match(/Objem batožinového priestoru\s+Základný[^\n]*?\((\d{3})\/[\d ]+\)/);
   const wltp=spec.match(/Spotreba paliva - WLTP cyklus\s+Kombinovaná \(l\/100 km\) ([\d,]+ - [\d,]+)/);
   return {brand:"Škoda",model:"Kodiaq",trim:"RS",engine:"2.0 TSI",power:"195 kW",fuel:"Benzín",
     drivetrain:"4x4",transmission:"7-st. DSG",lengthMm:length?parseNumeric(length[1]):null,
     trunkLiters:trunk?Number(trunk[1]):null,consumptionWltp:wltp?wltp[1]+" l/100 km":null,
-    base,extra,option:"PZA",priceSource,officialUrl:rsHome,tech};
+    base,extra,maintenance,option:"PZA",priceSource,officialUrl:rsHome,tech};
 }
 async function hyVariant(state){
   const [html,links]=await Promise.all([hyHome,hyLists].map(url=>catalogueBytes(url,state,1600000,false)));
@@ -2124,12 +2131,19 @@ async function hyVariant(state){
     /STYLE ELEGANCE PREMIUM CALLIGRAPHY[\s\S]{1,260}7-miestne prevedenie/.test(list),"Santa Fe table");
   const base=priceRow(list,/^STYLE 1\.6 T-GDi HEV 6 AT 176\/239 4 x 2 (\d{2} \d{3}) €/gm);
   const extra=priceRow(list,/^7-miestne prevedenie (\d \d{3}) €(?: \1 €){3}$/gm);
-  const length=list.match(/Celková dĺžka \(mm\) (\d \d{3})/);
-  const wltp=list.match(/Pohon 4 x 2 4 x 4[\s\S]{0,1800}SPOTREBA PALIVA [^\n]*\(WLTP\)\s+Cyklus - kombinovaný (\d,\d ‒ \d,\d)/);
+  rememberPage(state,hyHome,html);
+  const hev=list.match(/ROZMERY SANTA FE Hybrid([\s\S]+?)ROZMERY SANTA FE Plug-in Hybrid/)?.[1]||"";
+  requireFact(/CELKOVÝ VÝKON HYBRIDNÉHO SYSTÉMU\s+Max. výkon \(kW\/k\) 176\/239/.test(hev),"hybrid identity");
+  const boot=hev.match(/Batožinový priestor [^\n]*pre 5-miestne prevedenie\s+(\d{3})\/[\d ]+ pre 6-\/7-miestne prevedenie/);
+  const maintenance=hev.match(/Servisný interval: [\d ]+km alebo \d+ mesiacov – čo nastane skôr/)?.[0];
+  const length=hev.match(/Celková dĺžka \(mm\) (\d \d{3})/);
+  const wltp=hev.match(/Pohon 4 x 2 4 x 4[\s\S]{0,1800}SPOTREBA PALIVA [^\n]*\(WLTP\)\s+Cyklus - kombinovaný (\d,\d ‒ \d,\d)/);
   return {brand:"Hyundai",model:"Santa Fe",trim:"Style",engine:"1.6 T-GDi HEV",power:"176 kW",
     drivetrain:"4x2",transmission:"6 AT",fuel:"Hybrid",officialUrl:hyHome,priceSource,
     lengthMm:length?parseNumeric(length[1]):null,consumptionWltp:wltp?wltp[1]+" l/100 km":null,
-    base,extra,option:"7-miestne prevedenie",modelYear:Number(list.match(/pre modelový rok (20\d\d)/)?.[1])||null};
+    base,extra,maintenance,trunkLiters:boot?Number(boot[1]):null,
+    trunkNote:boot?"Údaj výrobcu pre 6/7-miestnu verziu. Objem za rozloženým tretím radom nie je potvrdený.":null,
+    option:"7-miestne prevedenie",modelYear:Number(list.match(/pre modelový rok (20\d\d)/)?.[1])||null};
 }
 function catalogueCar(row){
   const {base,extra,option,tech,...car}=row;
@@ -2137,7 +2151,69 @@ function catalogueCar(row){
   return {...car,name:car.brand+" "+car.model,body:"SUV",seats:7,verifiedSeatOptions:[7],
     price:(base+extra)+" €",currentModelVerified:true,marketStatus:"verified",sourceIds:[],
     reason:`Cenníková cena ${base} € plus ${extra} € za ${option}. Cena je bez bonusov.`,
-    pros:["Dostupných sedem miest"],cons:["Za tretí rad sa pripláca."],maintenance:"Neoverené"};
+    pros:["Sedem miest vrátane tretieho radu",car.drivetrain==="4x4"?"Pohon všetkých kolies":"Hybridný systém so 6-stupňovým automatom"],
+    cons:["Tretí rad zvyšuje cenu o "+extra+" €."],maintenance:car.maintenance||"Neoverené",tech};
+}
+const mazHome="https://www.mazda.sk/modely/mazda-cx-80/";
+async function mazVariant(state){
+  const [html,links]=await Promise.all([mazHome,"https://www.mazda.sk/formulare/cenniky-brozury/"].map(u=>catalogueBytes(u,state,2600000,false)));
+  const path="/konfigurator/MAZDA%20CX-80/5WGN/exclusiveline#grade";
+  requireFact(/<title>Mazda CX-80 .*2027<\/title>/.test(html)&&html.includes(path)&&!isExplicitModelUnavailable(stripHtml(html)),"CX-80 offer");
+  const urls=new Set([...links.matchAll(/https:\/\/media-assets\.mazda\.eu\/raw\/upload\/+mazdask\/[\w/-]+\/mazda_cx80_2027[\w-]*_sk\.pdf(?:\?rnd=\w+)?/g)].map(m=>m[0]));
+  requireFact(urls.size===1,"CX-80 list");
+  const [priceSource]=urls;
+  const list=await readList(priceSource,state);
+  const date=list.match(/Odporúčané koncové ceny v (?:€|EUR) s DPH sú platné od ([\d.]+)/);
+  requireFact(date,"CX-80 date");
+  datedList("platný od "+date[1]);
+  requireFact(/Mazda CX-80 je naše .*SUV s tromi radmi sedadiel\s+až pre sedem cestujúcich/.test(list)&&
+    /Druhý rad sedadiel s lavicou \(3 sedadlá\)[^\n]+(?: ){5}/.test(list)&&
+    /Tretí rad sedadiel \(2 sedadlá\)[^\n]+(?: ){5}/.test(list)&&
+    /Motor \(kW \(k\)\/ot\/min\) 141 \(192\)\/6 000 187 \(254\)\/3 750/.test(list)&&
+    /Typ prevodovky 8-stupňová automatická 8-stupňová automatická/.test(list),"CX-80 specification");
+  const base=priceRow(list,/^3\.3 E-SKYACTIV-D 254 K 4WD\s+EXCLUSIVE-LINE (\d{2} \d{3}) €$/gm);
+  const fee=priceRow(list,/Cena neobsahuje prípravu a aktiváciu vozidla v systéme Mazda (\d{3,4}) €$/gm);
+  requireFact([...list.matchAll(/Cena neobsahuje prípravu a aktiváciu vozidla v systéme Mazda ([\d ]+) €/g)].every(m=>parsePriceNumber(m[1])===fee),"conflicting activation fee");
+  const boot=list.match(/tretí rad: vzpriamené\)[^\n]+\npriestoru pod podlahou\) \(l\)\s+(\d+) \1/);
+  const fuel=list.match(/SPOTREBA PALIVA \(L\/100 KM\) – WLTP[\s\S]{1,350}Kombinovaná [\d,-]+ (\d,\d-\d,\d)/);
+  const car={brand:"Mazda",model:"CX-80",name:"Mazda CX-80",trim:"Exclusive-Line",engine:"3.3 e-Skyactiv D",body:"SUV",
+    power:"187 kW",seats:7,verifiedSeatOptions:[7],currentModelVerified:true,marketStatus:"verified",fuel:"Nafta",drivetrain:"4x4",
+    transmission:"8-st. automatická",lengthMm:/Celková dĺžka \(mm\) 4 995 4 995/.test(list)?4995:null,
+    trunkLiters:boot?Number(boot[1]):null,consumptionWltp:fuel?fuel[1]+" l/100 km":null,
+    price:(base+fee)+" €",priceSource,officialUrl:mazHome,configurator:new URL(path,mazHome).href,
+    maintenance:list.includes("ELEKTRONICKÁ SERVISNÁ KNIŽKA")?"Mazda eviduje servis elektronicky. Interval výmeny oleja pre túto verziu sa nepodarilo potvrdiť.":null,
+    reason:"Cena "+base+" € zahŕňa sedem miest. Príprava a aktivácia stojí ďalších "+fee+" €.",
+    pros:["Sedem miest v štandardnej výbave","Pohon všetkých kolies"],cons:["Príprava vozidla sa účtuje zvlášť."]};
+  rememberPage(state,mazHome,html);
+  return car;
+}
+
+// Save only the relevant URLs in this request, never the manufacturer's HTML.
+function rememberPage(state,url,html){
+  if(!state)return;
+  const photos=[];
+  let configurator="";
+  const add=(path,trim="")=>{
+    if(!path)return;
+    const href=safeHttpsUrl(new URL(path.replaceAll("&amp;","&"),url).href);
+    if(href&&!photos.some(p=>p.url===href))photos.push({url:href,source:url,officialCurrentModel:true,trim});
+  };
+  if(url==="https://www.vw.sk/tayron/tayron"){
+    const link="https://groupcms-services-api.porsche-holding.com/urls/cc/V/sk?modelCode=215";
+    if(html.includes('href="'+link+'"'))configurator=link;
+    for(const m of html.matchAll(/<img alt="VW Tayron zaparkovaný[^"]*"[^>]*?\ssrc="(\/dam\/images\/[^"]+\/VW_Tayron-5)"/gi))add(m[1]);
+    add(html.match(/<meta property="og:image" content="(https:\/\/www\.vw\.sk\/dam\/images\/[^"]+\/TY0025_PSO)"/i)?.[1]);
+  }else if(url===rsHome){
+    add(html.match(/<img alt="Kodiaq(?: RS)?" srcSet="(https:\/\/cdn\.skoda-auto\.com\/images\/external\/\w+\/DerivativeIntroductionModule\/\w+\/Default_bp1920_1\.webp)"/i)?.[1],"RS");
+    configurator=html.match(/href="(https:\/\/clg\.skoda-auto\.com(?::443)?\/api\/link\?[^"]*modelCode=PS&amp;[^"]*salesProgram=SVK&amp;tool=CC3)"[^>]*title="Konfigurátor"/)?.[1]?.replaceAll("&amp;","&")||"";
+  }else if(url===hyHome){
+    const path="/sk/sk/konfigurator/santa-fe.html";
+    if(html.includes('href="'+path+'"'))configurator=new URL(path,url).href;
+    add(html.match(/<meta property="og:image" content="(https:\/\/www\.hyundai\.com\/sk\/sk\/modely\/santa-fe\.thumb[^"]+)"/i)?.[1]);
+  }else if(url===mazHome){
+    add(html.match(/https:\/\/media-assets\.mazda\.eu\/image\/upload\/q_auto,f_auto\/mazdask\/globalassets\/cars\/2027-cx-80\/assets\/clearcuts\/mme_cx-80-exclusive-line-[\w-]+\.png(?:\?rnd=\w+)?/i)?.[0],"Exclusive-Line");
+  }else return;
+  (state.media??=new Map()).set(url,{photos,configurator});
 }
 function canOfferComparison(f) {
   return f.body==="SUV" && f.seats===7 && f.budget>0 && f.power>0 &&
@@ -2145,7 +2221,6 @@ function canOfferComparison(f) {
 }
 async function catalogueComparison(input,state){
   const f=input.filters; state.filters=f;
-  requireFact(canOfferComparison(f)&&!f.brandOrigin && !input.naturalLanguage,"comparison scope");
   const vw=async()=>{
     const candidate={brand:"Volkswagen",model:"Tayron"};
     const offer=await verifyOfficialPage(candidate,{title:"Volkswagen Tayron",url:"https://www.vw.sk/tayron/tayron"},state);
@@ -2154,35 +2229,33 @@ async function catalogueComparison(input,state){
     requireFact(doc,"VW list");
     return normalizeCar({},candidate,assignSourceIds([doc,offer]),f);
   };
-  const checks=await Promise.allSettled([vw(),rsVariant(state),hyVariant(state)]);
-  if (checks.some(r=>r.status==="rejected")){
-    console.warn("CARMATCH AI: comparison incomplete",checks.map(r=>r.status==="rejected"?cleanString(r.reason?.message,90):"ok"));
-    throw new HttpError("Nepodarilo sa overiť všetky tri aktuálne cenníky. Skús to neskôr.",503,"CATALOGUE_UNAVAILABLE");
-  }
-  const [tay,rs,hy]=checks.map(r=>r.value);
-  const cars=[tay,catalogueCar(rs),catalogueCar(hy)];
-  try { validateFilters(cars,f); }
-  catch(error) {
-    if(error.code!=="FILTER_NOT_VERIFIED") throw error;
-    throw new HttpError("Trojica z cenníkov nespĺňa všetky zvolené filtre.",422,"FILTER_NOT_VERIFIED");
-  }
-  const sources=[];
-  for(const car of cars){
-    car.sourceIds=[];
-    for(const [title,url] of [["Model",car.officialUrl],["Cenník",car.priceSource],["Technické údaje",car.brand==="Škoda"?rs.tech:null]]){
-      if(!url)continue;
-      const id="S"+(sources.length+1);
-      sources.push({id,title:car.name+" · "+title,url});
-      car.sourceIds.push(id);
+  const jobs=[vw(),rsVariant(state).then(catalogueCar),hyVariant(state).then(catalogueCar),mazVariant(state)];
+  const checked=await Promise.allSettled(jobs.map(async job=>{
+    const car=await job;
+    validateFilters([car],f);
+    requireFact(car.priceSource&&car.officialUrl&&car.currentModelVerified,"unverified catalogue");
+    return car;
+  }));
+  // Prefer complete configurations. Use price only to order equally complete matches.
+  const quality=c=>[c.lengthMm,c.trunkLiters,c.consumptionWltp,c.maintenance].filter(v=>v&&v!=="Neoverené").length;
+  const pool=checked.filter(r=>r.status==="fulfilled").map(r=>r.value)
+    .sort((a,b)=>quality(b)-quality(a)||parseNumeric(a.price)-parseNumeric(b.price));
+  console.info("CARMATCH AI: catalogue pool",checked.map(r=>r.status==="fulfilled"?r.value.name:cleanString(r.reason?.message,80)));
+  const entries=pool.map(car=>{
+    const sources=[];
+    for(const [title,url] of [["Model",car.officialUrl],["Cenník",car.priceSource],["Technické údaje",car.tech]]){
+      if(url)sources.push({title:car.name+" · "+title,url,snippet:[car.engine,car.power,car.price,car.seats+" miest"].join(" | ")});
     }
+    return {candidate:{brand:car.brand,model:car.model},sources,car};
+  });
+  if(entries.length<3 && !((GROQ_API_KEY||OPENROUTER_API_KEY)&&(SERPER_API_KEY||TAVILY_API_KEY))){
+    throw new HttpError("Nepodarilo sa overiť tri rôzne vozidlá.",422,"FILTER_NOT_VERIFIED");
   }
-  console.info("CARMATCH AI: three catalogue configurations checked",cars.map(c=>[c.name,c.price,c.power,c.seats]));
-  return {cars:await mapWithConcurrency(cars,3,car=>findPhotosForCar(car,state)),sources};
+  return buildCars(input,state,entries.slice(0,3));
 }
-
 async function catalogueBytes(url,state,limit,pdf) {
   const target = new URL(url);
-  if (!["https://www.vw.sk","https://www.skoda-auto.sk","https://webapps.skoda-auto.sk","https://www.hyundai.com","https://dmassets.hyundai.com"].includes(target.origin) || target.username || target.password) throw Error("origin");
+  if (!["https://www.vw.sk","https://www.skoda-auto.sk","https://webapps.skoda-auto.sk","https://www.hyundai.com","https://dmassets.hyundai.com","https://www.mazda.sk","https://media-assets.mazda.eu"].includes(target.origin) || target.username || target.password) throw Error("origin");
   const res = await fetchWithTimeout(url,{redirect:"error"},boundedTimeout(state,10000));
   try {
     if (!res.ok || !res.body || Number(res.headers.get("content-length"))>limit) throw Error("catalogue HTTP "+res.status);
@@ -2219,6 +2292,10 @@ async function tayronDocument(candidate,offers,state) {
     const {text}=await extractText(bytes);
     const [row]=readTayronRows(text,state.filters);
     if (!row) throw Error("no compatible row or changed layout");
+    if(row.code==="TH12" && /R-Line Palivo Prevodovka \/ Pohon Výkon/.test(text[0]) &&
+        text[0].split("*TH12 ").length===2 && /Sériová výbava Tayron R-Line/.test(text.join(" "))) row.trim="R-Line";
+    if(/Servisné balíky Volkswagen/.test(text.join(" ")) && /Servisný balík - 5 rokov \/ max. 75 000km/.test(text.join(" ")))
+      row.maintenance="V cenníku je servisný balík na 5 rokov alebo 75 000 km. Zahrnutie v cene nie je potvrdené.";
     console.info("CARMATCH AI: VW PDF verified",row);
     return {title:"Volkswagen Tayron | Cenník",url,documentRow:row,
       snippet:`Volkswagen Tayron SUV | ${row.code} ${row.engine} ${row.kw} kW | ${row.fuel} ${row.drive||""} | PG4 7 miest | Cena vozidla ${row.total} €`};
@@ -2331,6 +2408,10 @@ async function checkPage(candidate, source, state = null) {
       let cursor = 0;
       for (let count = 0; count < 8; count++) {
         const modelIndex = normalizedPage.indexOf(modelNorm, cursor);
+        if(modelIndex>=0 && (/[a-z0-9]/.test(normalizedPage[modelIndex-1]||"") || /[a-z0-9]/.test(normalizedPage[modelIndex+modelNorm.length]||""))){
+          cursor=modelIndex+modelNorm.length;
+          continue;
+        }
         if (modelIndex < 0) break;
         if (/[a-z0-9]/.test(normalizedPage.charAt(modelIndex - 1) + normalizedPage.charAt(modelIndex + modelNorm.length))) {
           cursor = modelIndex + modelNorm.length;
@@ -2343,7 +2424,7 @@ async function checkPage(candidate, source, state = null) {
     }
     const commercialSignal = context =>
       /\b(?:configure|configurator|konfigurator|konfigurovat|nakonfigurovat|objednat online|cennik|price list|cena od|starting price|cenova ponuka|vyziadat cenovu ponuku|in stock|skladove vozidla|available to order|order now|request a quote|check availability)\b/i.test(context) ||
-      /\b(?:zobrazit|zobrazi[tť]|vyziadat|vyžiadať|cenov[uú] ponuku|viac o modeli|configure now)\b/i.test(context);
+      /\b(?:vyziadat ponuku|cenovu ponuku|configure now)\b/i.test(context);
     const activeModelContext = modelContexts.find(commercialSignal) || "";
     const liveModelCardEvidence = Boolean(activeModelContext) && !isExplicitModelUnavailable(activeModelContext);
     const liveVerified = !isMediaOrArchive({ url, title, snippet: merged }) &&
@@ -2356,6 +2437,7 @@ async function checkPage(candidate, source, state = null) {
       // but it must still include an exact model match and not be unavailable.
       (liveModelCardEvidence && commercialSignal(activeModelContext))
     );
+    if(state && liveSaleEvidence && modelInHeading) rememberPage(state,url,html);
     const sourceTitle = liveModelCardEvidence
       ? `${candidate.brand} ${candidate.model} | ${title}`
       : `${title}${pageTitle && pageTitle !== title ? ` | ${pageTitle}` : ""}`;
@@ -2439,6 +2521,12 @@ async function collectModelSources(candidates, firstId, searchState) {
         // The same mandatory list would be requested again after web search.
         return [offer];
       }
+    }
+    const skHosts=(EUROPEAN_DOMAINS[brandKey(candidate.brand)]||[])
+      .map(h=>h.split("/")[0].replace(/^www\./,"")).filter(h=>h.endsWith(".sk"));
+    if(skHosts.length && skHosts.every(h=>(searchState.hostTimeouts?.get(h)||0)+(searchState.hostDenials?.get(h)||0)>=3)){
+      for(const h of skHosts)(searchState.skippedHosts??=new Set()).add(h);
+      return [];
     }
     const queries = modelResearchQueries(candidate);
     const offerTypes = new Set([
@@ -3333,13 +3421,13 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
     const car = {...identity, body:"SUV", seats:7, verifiedSeatOptions:[7], engine:row.engine,
       power:row.kw+" kW", price:row.total+" €", priceSource:doc.url, officialUrl:offer.url,
       currentModelVerified:true, marketStatus:"verified", generation:null, modelYear:null, year:null,
-      generationStatus:"unverified", modelYearStatus:"unverified", trim:"Neoverené",
+      generationStatus:"unverified", modelYearStatus:"unverified", trim:row.trim||"Neoverené",
       drivetrain:row.drive||"Neoverené", fuel:row.fuel, transmission:"7-st. automatická DSG",
-      lengthMm:null,trunkLiters:null,consumptionWltp:"Neoverené", maintenance:"Neoverené",
+      lengthMm:null,trunkLiters:null,consumptionWltp:"Neoverené", maintenance:row.maintenance||"Neoverené",
       selectedVariantAnchor:row.code, selectedVariantSourceCount:1, technicalEvidenceSourceCount:1,
       officialTechnicalSourceCount:1, seatEvidenceSourceCount:1, sourceIds:[offer.id,doc.id],
       reason:`Cenníková cena ${row.base} € plus ${row.extra} € za sedemmiestne prevedenie PG4. Výpočet bez bonusov.`,
-      pros:["Tretí rad s dvomi samostatnými sedadlami"],cons:["Za sedem miest sa pripláca."]};
+      pros:["Tretí rad s dvomi samostatnými sedadlami"],cons:["Za tretí rad sa pripláca "+row.extra+" €."]};
     validateFilters([car],filters);
     return car;
   }
@@ -3489,11 +3577,14 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
     .filter(source => source?.id)
     .map(source => [source.id, source])).values()].map(source => source.id);
   const priceSource = price !== "Cena neoverená"
-    ? verifyPriceSource(raw.priceSource, price, officialPriceEvidenceSources.map(source => source.id), carSources, identity.brand)
+    ? [raw.priceSource,...officialPriceEvidenceSources.map(s=>s.url)].map(url=>
+      verifyPriceSource(url,price,officialPriceEvidenceSources.map(s=>s.id),officialPriceEvidenceSources,identity.brand)).find(Boolean)||""
     : "";
   const finalPrice = priceSource ? price : "Cena neoverená";
-  const configurator = verifyConfiguratorUrl(raw.configurator, sourceIds, carSources, identity.brand);
-  const officialUrl = verifyOfficialUrl(raw.officialUrl, sourceIds, carSources, identity.brand);
+  const configurator = [raw.configurator,...marketEvidenceSources.map(s=>s.url)].filter(u=>
+    /konfigur|configur|build-and-price/i.test(u||"")).map(url=>
+    verifyConfiguratorUrl(url,sourceIds,marketEvidenceSources,identity.brand)).find(Boolean)||"";
+  const officialUrl = verifyOfficialUrl(raw.officialUrl, sourceIds, marketEvidenceSources, identity.brand);
   const supportedList = value => Array.isArray(value)
     ? value.slice(0, 4).map(item => cleanString(item, 150)).filter(item => item &&
       hasCorroboratedTechnicalSupport(identity.brand, variantSources,
@@ -3543,9 +3634,13 @@ function normalizeCar(rawValue, candidate, sources, filters = {}) {
     reason,
     pros: supportedList(raw.pros),
     cons: supportedList(raw.cons),
-    maintenance: "Neoverené",
+    maintenance: (() => {
+      const intervals=new Set(variantSources.filter(s=>s.liveVerified&&isSlovakManufacturerSource(identity.brand,s)&&
+        isOfficialManufacturerSource(identity.brand,s)).map(s=>textOfSource(s).match(/(?:servisný interval|interval výmeny oleja)\s*:?\s*\d{1,2} ?000 km alebo \d{1,2} mesiacov/i)?.[0]).filter(Boolean));
+      return intervals.size===1?[...intervals][0]:"Neoverené";
+    })(),
     configurator,
-    officialUrl,
+    officialUrl:officialUrl||marketEvidenceSources[0]?.url,
     sourceIds,
     technicalEvidenceSourceCount: technicalEvidenceSources.length,
     officialTechnicalSourceCount: technicalEvidenceSources.filter(source => isOfficialManufacturerSource(identity.brand, source)).length,
@@ -3571,7 +3666,7 @@ function fuelKind(value) {
 
 function validateFilters(cars, filters) {
   for (const car of cars) {
-    if (filters.seats && (car.seats === null || car.seats < filters.seats)) {
+    if (filters.seats && (!Number.isInteger(car.seats) || car.seats < filters.seats)) {
       throw new HttpError(`${car.name}: požadovaný počet sedadiel sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
     }
     if (filters.power && (parsePowerKw(car.power) === null || parsePowerKw(car.power) < filters.power)) {
@@ -3583,13 +3678,13 @@ function validateFilters(cars, filters) {
         { car: car.name, field: "power", verifiedPowerKw, requiredMinimumKw: filters.power }
       );
     }
-    if (filters.trunk && (car.trunkLiters === null || car.trunkLiters < filters.trunk)) {
+    if (filters.trunk && (!Number.isFinite(car.trunkLiters) || car.trunkNote || car.trunkLiters < filters.trunk)) {
       throw new HttpError(`${car.name}: požadovaný objem kufra sa nepodarilo potvrdiť alebo ho auto nespĺňa.`, 502, "FILTER_NOT_VERIFIED");
     }
-    if (filters.length && (car.lengthMm === null || car.lengthMm > filters.length * 1000)) {
+    if (filters.length && (!Number.isFinite(car.lengthMm) || car.lengthMm > filters.length * 1000)) {
       throw new HttpError(`${car.name}: požadovanú dĺžku sa nepodarilo potvrdiť alebo ju auto prekračuje.`, 502, "FILTER_NOT_VERIFIED");
     }
-    if (filters.year && (car.modelYear === null || car.modelYear < filters.year)) {
+    if (filters.year && (!Number.isInteger(car.modelYear) || car.modelYear < filters.year)) {
       throw new HttpError(`${car.name}: modelový rok sa nepodarilo potvrdiť alebo je starší než požadovaný rok.`, 502, "FILTER_NOT_VERIFIED");
     }
     if (filters.budget) {
@@ -3661,7 +3756,11 @@ function photoMetadataMatchDetails(item, car) {
   if (!haystack || rejectedPhotoText(title) || isSpeculativeSource({ title, snippet: source })) return null;
   if (!brandMatchesText(car.brand, `${title} ${source}`) || !modelMatchesText(car.model, `${title} ${source}`)) return null;
 
+  const trim=normalized(car.trim);
+  if(trim && trim!=="neoverene" && !(" "+haystack+" ").includes(" "+trim+" "))return null;
+  if(/\b(?:phev|plug in)\b/.test(haystack)&&/\bhev\b/.test(normalized(car.engine)))return null;
   const years = [...haystack.matchAll(/\b(20\d{2})\b/g)].map(match => Number(match[1]));
+  if(Number.isInteger(car.modelYear)&&years.some(y=>y!==car.modelYear))return null;
   const yearMatch = Number.isInteger(car.modelYear) && years.includes(car.modelYear);
   const generationMatch = Boolean(car.generation) && generationPhotoMatch(title, car);
   const nowYear = new Date().getUTCFullYear();
@@ -3672,10 +3771,13 @@ function photoMetadataMatchDetails(item, car) {
     isEuropeanManufacturerSource(car.brand, sourceObject) &&
     isProductPagePath(source, car.model);
   const trustedRecentPublisher = recentYearMatch && isTrustedVehicleSource(car.brand, sourceObject);
+  if(!source || !(officialCurrentProductPage || isTrustedVehicleSource(car.brand,sourceObject) ||
+      (new URL(source).hostname==="commons.wikimedia.org" && (yearMatch||generationMatch))))return null;
 
   // If an explicit year/generation is known, keep exact matching. If it is
   // unknown, accept only an OEM European product page or a recent model-year
   // image from a source on the technical-source allow-list.
+  if(car.generation && !generationMatch)return null;
   if (car.generation || Number.isInteger(car.modelYear)) {
     if (!generationMatch && !yearMatch) return null;
   } else if (!officialCurrentProductPage && !trustedRecentPublisher) {
@@ -3697,8 +3799,9 @@ function photoMetadataMatches(item, car) {
 async function searchSerperPhotos(car, state) {
   if (!SERPER_API_KEY || state?.disabled?.serperImages || state?.disabled?.serper) return [];
   const hint = car.generation || (car.modelYear ? `model year ${car.modelYear}` : `current model ${new Date().getUTCFullYear()} official European product`);
+  const trim=car.trim&&car.trim!=="Neoverené"?car.trim:"";
   const queries = [
-    `${car.brand} ${car.model} ${hint} official press photo exterior`,
+    `${car.brand} ${car.model} ${trim} ${hint} official press photo exterior`,
     `${car.brand} ${car.model} current generation manufacturer photo front three quarter`
   ];
   const output = [];
@@ -3719,7 +3822,8 @@ async function searchSerperPhotos(car, state) {
     for (const item of rows) {
       const matchDetails = photoMetadataMatchDetails(item, car);
       if (!matchDetails) continue;
-      const url = safeHttpsUrl(item.imageUrl || item.thumbnailUrl);
+      if (Number(item.imageWidth)>0 && Number(item.imageWidth)<900) continue;
+      const url = safeHttpsUrl(item.imageUrl);
       const source = safeHttpsUrl(item.link);
       if (!url || !source || seen.has(url)) continue;
       seen.add(url);
@@ -3741,7 +3845,7 @@ async function searchSerperPhotos(car, state) {
 
 async function searchCommonsPhotos(car, state = null) {
   const hint = car.generation || (car.modelYear ? ` ${car.modelYear}` : ` ${new Date().getUTCFullYear()}`);
-  const query = `${car.brand} ${car.model}${hint}`;
+  const query = `${car.brand} ${car.model} ${car.trim==="Neoverené"?"":car.trim||""} ${hint}`;
   const params = new URLSearchParams({
     action: "query", generator: "search", gsrsearch: query, gsrnamespace: "6", gsrlimit: "35",
     prop: "imageinfo", iiprop: "url|extmetadata", iiurlwidth: "1400", format: "json", origin: "*"
@@ -3783,24 +3887,30 @@ async function searchCommonsPhotos(car, state = null) {
 }
 
 async function findPhotosForCar(car, state) {
+  const media=state.media?.get(car.officialUrl);
+  if(media?.configurator)car.configurator=media.configurator;
+  const manufacturer=media?.photos||[];
+  const direct=manufacturer.filter(p=>p.trim&&p.trim===car.trim);
+  const illustrations=manufacturer.filter(p=>!p.trim).map(p=>({...p,illustration:true}));
   // Photo discovery is optional: never sacrifice otherwise verified cars just
   // because an image provider is slow or has no exact-generation photograph.
-  if (remainingRequestMs(state) <= REQUEST_SAFETY_BUFFER_MS + 1500) {
+  if (!manufacturer.length && remainingRequestMs(state) <= REQUEST_SAFETY_BUFFER_MS + 1500) {
     return {
       ...car,
       image: "", imageUrl: "", photoSource: "", imageCandidates: [], images: [], photoStatus: "unavailable"
     };
   }
-  let photos = [];
-  if (SERPER_API_KEY && !state?.disabled?.serperImages && !state?.disabled?.serper) {
+  let photos = [...direct];
+  if (!photos.length && SERPER_API_KEY && !state?.disabled?.serperImages && !state?.disabled?.serper) {
     try { photos = await searchSerperPhotos(car, state); }
     catch (error) { console.warn("CARMATCH AI: Serper photo search failed", { car: car.name, message: cleanString(error?.message, 220) }); }
   }
-  if (!photos.length) {
+  if (!photos.length && !illustrations.length) {
     try { photos = await searchCommonsPhotos(car, state); }
     catch (error) { console.warn("CARMATCH AI: Wikimedia photo search failed", { car: car.name, message: cleanString(error?.message, 220) }); }
   }
 
+  photos.push(...illustrations);
   if (!photos.length) {
     console.warn("CARMATCH AI: no verified model photo found", { car: car.name, generation: car.generation, modelYear: car.modelYear });
     return {
@@ -3819,7 +3929,7 @@ async function findPhotosForCar(car, state) {
     photoSource: selected.source,
     imageCandidates: photos,
     images: photos,
-    photoStatus: exactGeneration ? "generation_matched" : exactYear ? "model_year_matched" : selected.officialCurrentModel ? "official_current_model" : "recent_model_match"
+    photoStatus: selected.illustration?"model_illustration":exactGeneration ? "generation_matched" : exactYear ? "model_year_matched" : selected.officialCurrentModel ? "official_current_model" : "recent_model_match"
   };
 }
 
@@ -3860,7 +3970,7 @@ function priorityCandidateSeeds(input) {
 
 /* ---------------------------- MAIN SEARCH ---------------------------- */
 
-async function buildCars(input, state) {
+async function buildCars(input, state, prepared=[]) {
   state.filters=input.filters;
   assertRequestBudget(state, "general_research");
   let generalSources=null;
@@ -3868,6 +3978,11 @@ async function buildCars(input, state) {
   const rejectedKeys = new Set();
   const candidateKeys = new Set();
   const verifiedByKey = new Map();
+  for(const entry of prepared){
+    const key=normalized(entry.car.name);
+    verifiedByKey.set(key,entry);
+    candidateKeys.add(key);
+  }
   const candidateQueue = [];
   let researchedCandidateCount = 0;
   let attemptsUsed = 0;
@@ -3937,6 +4052,10 @@ async function buildCars(input, state) {
         if (input.filters.brandOrigin === "Germany" && !isGermanBrand(brand)) {
           addRejected(candidate, "non_german_brand");
           invalidNames.push({ index: index + 1, car: `${brand} ${model}`, reason: "non_german_brand" });
+          continue;
+        }
+        if (input.filters.avoid && brandIsAvoided(brand,input.filters.avoid)) {
+          addRejected(candidate,"excluded_brand");
           continue;
         }
         const nonCanonical =
@@ -4181,15 +4300,17 @@ async function buildCars(input, state) {
   });
 
   assertRequestBudget(state, "final_vehicle_data");
-  const finalPrompt = detailedPrompt(input, candidates, assignedModelSources);
+  const fromList=i=>({...verifiedEntries[i].car,sourceIds:assignedModelSources[i].map(s=>s.id)});
+  const complete=verifiedEntries.every(e=>e.car);
+  const finalPrompt = complete?"":detailedPrompt(input, candidates, assignedModelSources);
   console.info("CARMATCH AI: final prompt prepared", {
     promptChars: finalPrompt.length,
     sourcesPerCar: assignedModelSources.map(rows => Math.min(rows.length, MAX_FINAL_AI_SOURCES_PER_CAR)),
     maxOutputTokens: 1600
   });
-  let cars = null;
+  let cars = complete?verifiedEntries.map((_,i)=>fromList(i)):null;
   let finalValidationError = null;
-  for (let finalAttempt = 0; finalAttempt < 2; finalAttempt++) {
+  for (let finalAttempt = 0; !complete && finalAttempt < 2; finalAttempt++) {
     const correctionPrompt = finalAttempt === 0
       ? finalPrompt
       : `${finalPrompt}\n\nOPRAVNÝ POKUS: Predchádzajúca odpoveď neprešla kontrolou filtrov: ${cleanString(finalValidationError?.message, 500)}. Technické detaily chyby: ${JSON.stringify(finalValidationError?.details || {})}. Vráť opravené tri objekty. Pre každé auto vyber konkrétnu motorizáciu len vtedy, ak jej výkon a cena sú jasne doložené v jej vlastných zdrojoch a spĺňajú filtre. Nepouži model/konfiguráciu s výkonom pod ${input.filters.power || 0} kW. Nepouži cenu, ktorá je zľavou, splátkou alebo leasingom. Ak model nemá doloženú vhodnú verziu, nepodsúvaj mu slabšiu. Výsledok musí byť konzistentný a pravdivý.`;
@@ -4207,7 +4328,7 @@ async function buildCars(input, state) {
             (Array.isArray(item[key]) ? item[key].length > 0 : cleanString(item[key]).length > 0)))) {
         throw new HttpError("AI nevrátila všetky tri pevne priradené dátové bloky vozidiel.", 502, "INVALID_CAR_RESULTS");
       }
-      const attemptCars = rawSlots.map((raw, index) => normalizeCar(raw, candidates[index], assignedModelSources[index], input.filters));
+      const attemptCars = rawSlots.map((raw, index) => verifiedEntries[index].car?fromList(index):normalizeCar(raw, candidates[index], assignedModelSources[index], input.filters));
       if (new Set(attemptCars.map(car => normalized(`${car.brand} ${car.model}`))).size !== 3) {
         throw new HttpError("Výsledok obsahuje duplicitné modely.", 502, "DUPLICATE_CARS");
       }
@@ -4270,7 +4391,14 @@ async function buildCars(input, state) {
     ].filter(Boolean)
   })));
 
-  const finalCars = await mapWithConcurrency(cars, 2, car => findPhotosForCar(car, state));
+  validateFilters(cars,input.filters);
+  if(new Set(cars.map(c=>normalized(c.brand+" "+c.model))).size!==3 || cars.some(c=>!c.currentModelVerified))
+    throw new HttpError("Nepodarilo sa overiť tri rôzne autá.",422,"FILTER_NOT_VERIFIED");
+  if(input.filters.body==="SUV" && input.filters.seats===7 && input.filters.budget && input.filters.power &&
+    cars.some(c=>!c.priceSource || !c.officialUrl || !c.engine || c.engine==="Neoverené" || !c.sourceIds?.length)){
+    throw new HttpError("Nepodarilo sa overiť všetky konfigurácie.",422,"FILTER_NOT_VERIFIED");
+  }
+  const finalCars = await mapWithConcurrency(cars, 3, car => findPhotosForCar(car, state));
   console.info("CARMATCH AI: photo verification", finalCars.map(car => ({
     car: car.name,
     photoStatus: car.photoStatus,
@@ -4285,7 +4413,7 @@ async function buildCars(input, state) {
 export default async function handler(req, res) {
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, backendVersion: "v67.8" });
+    return json(res, 200, { ok: true, backendVersion: "v68" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -4297,7 +4425,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    backendVersion: "v67.8",
+    backendVersion: "v68",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -4312,6 +4440,12 @@ export default async function handler(req, res) {
     const requestBody=parseBody(req.body);
     const input = normalizeInput(requestBody);
     const compare=requestBody.compareCatalogues===true;
+    // Free text with additional requirements must go through the ordinary research path.
+    const simpleText=(!input.naturalLanguage || (
+      canOfferComparison(input.filters) && !/[<>≤≥]/.test(input.naturalLanguage) &&
+      /^(?:\d+|suv|miestne|miestny|miest|osob|sedadiel|do|eur|k|tisic|nad|kw|aspon|od|s|a|pre|vykon|vykonom|chcem|hladam|rodinne|nove|auto)(?: (?:\d+|suv|miestne|miestny|miest|osob|sedadiel|do|eur|k|tisic|nad|kw|aspon|od|s|a|pre|vykon|vykonom|chcem|hladam|rodinne|nove|auto))*$/.test(normalized(input.naturalLanguage))
+    ));
+    const usePool=compare || (simpleText && !input.filters.brandOrigin && input.filters.seats===7 && input.filters.body==="SUV" && !input.filters.style);
     if (compare && (!canOfferComparison(input.filters)||input.filters.brandOrigin||input.naturalLanguage)) {
       throw new HttpError("Skontroluj filtre porovnania.",400,"INVALID_COMPARISON");
     }
@@ -4323,10 +4457,10 @@ export default async function handler(req, res) {
     if (!SUPABASE_URL || !SUPABASE_API_KEY) {
       throw new HttpError("Supabase nie je nakonfigurovaný vo Vercel Environment Variables.", 500, "SUPABASE_CONFIG");
     }
-    if (!compare && !GROQ_API_KEY && !OPENROUTER_API_KEY) {
+    if (!usePool && !GROQ_API_KEY && !OPENROUTER_API_KEY) {
       throw new HttpError("AI poskytovateľ nie je nakonfigurovaný. Nastav GROQ_API_KEY alebo OPENROUTER_API_KEY.", 500, "AI_CONFIG");
     }
-    if (!compare && !SERPER_API_KEY && !TAVILY_API_KEY) {
+    if (!usePool && !SERPER_API_KEY && !TAVILY_API_KEY) {
       throw new HttpError("Chýba SERPER_API_KEY alebo TAVILY_API_KEY. Bez webového vyhľadávania nie je možné overovať aktuálne údaje.", 500, "WEB_SEARCH_CONFIG");
     }
 
@@ -4337,19 +4471,19 @@ export default async function handler(req, res) {
     consumed = quota.consumed;
     remaining = quota.remaining;
 
-    const result = compare ? await catalogueComparison(input,state) : await buildCars(input, state);
+    const result = usePool ? await catalogueComparison(input,state) : await buildCars(input, state);
 
     return json(res, 200, {
       cars: result.cars,
       sources: result.sources,
       remaining,
       dailyLimit: DAILY_LIMIT,
-      backendVersion: "v67.8",
+      backendVersion: "v68",
       warning: null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v67.8 backend error:", {
+    console.error("CARMATCH AI v68 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -4397,11 +4531,11 @@ export default async function handler(req, res) {
       message,
       error: message,
       code,
-      backendVersion: "v67.8",
+      backendVersion: "v68",
       ...(interrupted ? {searchSummary:{researched:state.researched||0,
         stopReason:code,confirmed:state.confirmed||[]}} : {}),
       ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
-        comparisonFilters:state.filters?.brandOrigin==="Germany" && state.filters.power<=176 && canOfferComparison(state.filters)
+        comparisonFilters:state.filters?.brandOrigin==="Germany" && canOfferComparison(state.filters)
           ? {budget:state.filters.budget,power:state.filters.power,seats:7,body:"SUV"}:undefined,
         searchSummary:{researched:error.details?.researchedCandidates,
           stopReason:error.details?.stopReason,confirmed:error.details?.confirmed||[]}
@@ -4411,4 +4545,4 @@ export default async function handler(req, res) {
     });
   }
 }
-// END CARMATCH AI v67.8
+// END CARMATCH AI v68
