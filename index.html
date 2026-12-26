@@ -16,7 +16,7 @@
     };
   </script>
   <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script defer src="app.js?v=23"></script>
+  <script defer src="app.js?v=24"></script>
 </head>
 <body>
 <div class="page-shell">
@@ -66,6 +66,12 @@
           </button>
           <div id="helperText" class="helper-text">Vyplnené filtre majú prednosť pred textom.</div>
           <div id="status" class="status" role="status" aria-live="polite"></div>
+          <div id="compareOption" hidden>
+            <p class="helper-text" id="compareText"></p>
+            <button type="button" class="search-button" id="compareButton" aria-describedby="compareText">
+              <span class="button-label">Porovnať aj iné značky</span><span class="button-arrow">→</span>
+            </button>
+          </div>
           <div class="usage-info"><span id="usageCount">Denný limit 5 vyhľadávaní</span><span>Zostáva <strong id="remainingSearches">—</strong></span></div>
           <div class="trust-row"><span><i></i>3 odporúčania</span><span><i></i>Slovenský trh</span><span><i></i>Zdroje cien</span></div>
         </form>
