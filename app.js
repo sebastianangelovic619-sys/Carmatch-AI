@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v27 • API v68.3
+// CARMATCH AI v28 • API v69.0
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -54,10 +54,11 @@
     for (const id of ["budget","seats","power","trunk","year"]) {
       if ($(id).value !== "") filters[id] = $(id).valueAsNumber;
     }
-    for (const id of ["drive","fuel","body","style","avoidBrands"]) {
-      const value = $(id).value.trim();
+    for (const id of ["drive","fuel","body","style","avoidBrands","transmission"]) {
+      const value = $(id)?.value.trim()||"";
       if (value) filters[id === "avoidBrands" ? "avoid" : id] = value;
     }
+    if ($("maxConsumption")?.value) filters.maxConsumption=$("maxConsumption").valueAsNumber;
     const naturalLanguage = query.value.trim().slice(0,1000);
     if (!naturalLanguage && !Object.keys(filters).length) {
       status("Napíš požiadavku alebo nastav aspoň jeden filter.", "error");
@@ -98,16 +99,14 @@
       const raw = await response.text();
       let data;
       try { data = JSON.parse(raw); } catch { data = null; }
-      if (data?.unlimited === true) usage(null,null);
+      if(data?.unlimited===true)usage(null,null);
+      else if(data?.unlimited===false&&unlimited)usage(undefined,data.dailyLimit);
       if (!response.ok) {
         if (response.status === 401 && data?.code === "invalid_token" && !attempt) continue;
         if (data?.code === "DAILY_LIMIT_REACHED") usage(0);
         const fallback = response.status === 504 ? "Overovanie trvalo príliš dlho." : "Vyhľadávanie je dočasne nedostupné.";
         const err=failure(data?.backendVersion && typeof data.message === "string" ? data.message : fallback);
-        if (data?.searchSummary?.confirmed?.length) {
-          err.publicMessage="Nepodarilo sa overiť tri rôzne autá podľa všetkých podmienok. " +
-            (unlimited?"Skús upraviť filtre.":data.refunded?"Vyhľadávanie sme ti vrátili.":"Vrátenie pokusu sa nepodarilo potvrdiť.");
-        }
+        if (data?.refunded && Number.isInteger(data.remaining)) usage(data.remaining,data.dailyLimit);
         throw err;
       }
       if (!Array.isArray(data?.cars) || data.cars.length !== 3 ||
@@ -307,6 +306,8 @@
 
     const submitted=JSON.stringify(payload());
     busy = button.disabled = true;
+    const locked=Array.from(form.querySelectorAll("input,textarea,select,.example-chip")).filter(el=>!el.disabled);
+    for(const el of locked)el.disabled=true;
     label.textContent = "Vyhľadávam…";
     section.hidden = true;
     results.replaceChildren();
@@ -330,6 +331,8 @@
       section.hidden = false;
       $("resultsCount").textContent = "3 odporúčania";
       $("resultsTitle").textContent=data.expandedBrands?"Výber doplnený o ďalšie značky":"Autá pre teba";
+      const noticeBox=$("resultNotice");
+      if(noticeBox){noticeBox.hidden=!data.warning;noticeBox.textContent=data.warning||"";}
       status(data.warning || "Hotovo. Našli sme tri autá.", "success");
       section.scrollIntoView({ behavior: "smooth", block: "start" });
       feedback();
@@ -339,6 +342,7 @@
     } finally {
       clearTimeout(timer);
       clearTimeout(notice);
+      for(const el of locked)el.disabled=false;
       busy = button.disabled = false;
       label.textContent = "Nájsť moje auto";
     }
