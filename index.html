@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#091019">
   <meta name="description" content="Porovnaj autá zo Slovenska aj zo sveta alebo vyhľadaj konkrétny model.">
   <title>CARMATCH AI — Nájdi svoje ideálne auto</title>
-  <link rel="stylesheet" href="style.css?v=70">
+  <link rel="stylesheet" href="style.css?v=71">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <script>
     window.CARMATCH_CONFIG = {
@@ -16,7 +16,7 @@
     };
   </script>
   <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script defer src="app.js?v=70"></script>
+  <script defer src="app.js?v=71"></script>
 </head>
 <body>
 <div class="page-shell">
@@ -66,10 +66,8 @@
               <label class="field field-wide"><span>Vynechať značky</span><input id="avoidBrands" maxlength="500" placeholder="Dacia, BMW"></label>
             </div>
           </details>
-        <div id="domestic">
-          <label class="opt"><input id="online" type="checkbox">Hľadať priamo na webe</label>
+          <label id="onlineRow" class="opt"><input id="online" type="checkbox">Hľadať priamo na webe</label>
           <label id="similarRow" class="opt"><input id="similar" type="checkbox" checked>Doplniť aj autá nad rozpočet alebo s nižším výkonom</label>
-        </div>
         <button id="searchButton" type="submit" disabled><span class="button-label">Porovnať autá</span><span aria-hidden="true">→</span></button>
         <div id="status" role="status" aria-live="polite"></div>
         <div class="row actions"><small>Filtre majú prednosť pred textom.</small><button type="reset">Vymazať</button></div>
