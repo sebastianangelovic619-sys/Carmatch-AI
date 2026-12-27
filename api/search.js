@@ -1,6 +1,6 @@
 "use strict";
 
-// CARMATCH AI v70. Unlimited only in test deployments.
+// CARMATCH AI v71. Unlimited only in test deployments.
 const DAILY_LIMIT = 5;
 const unlimited = ["preview", "development"].includes(process.env.VERCEL_ENV);
 const dailyLimit = unlimited ? null : DAILY_LIMIT;
@@ -407,6 +407,33 @@ function boundedTimeout(state, requestedMs) {
   return Math.max(1, Math.min(requested, available));
 }
 
+// Shared only within a warm server instance. Never share results of different queries.
+const creditPause = new Map();
+const creditProbes = new Map();
+const CREDIT_RETRY_MS = 120000;
+function pausedForCredits(provider){
+  return (creditPause.get(provider)||0)>Date.now();
+}
+async function providerCall(state,provider,worker){
+  const tested=state.testedProviders??=new Set();
+  while(!tested.has(provider)&&creditProbes.has(provider))await creditProbes.get(provider);
+  if(pausedForCredits(provider)){
+    state.disabled[provider]=true;
+    if(provider==="serper")state.disabled.serperImages=true;
+    (state.exhausted??=new Set()).add(provider);
+    return [];
+  }
+  if(state.disabled[provider]||state.paused[provider])return [];
+  if(tested.has(provider))return worker();
+  let release;
+  creditProbes.set(provider,new Promise(resolve=>{release=resolve}));
+  try{return await worker()}
+  finally{
+    tested.add(provider);
+    creditProbes.delete(provider);
+    release();
+  }
+}
 function createSearchState() {
   const startedAt = Date.now();
   return {
@@ -452,7 +479,10 @@ function recordSearchFailure(state, provider, error) {
   });
   if (state.failures.length > 16) state.failures.shift();
   const exhausted=/not enough credits|insufficient (?:balance|credits)|out of credits|exceeds your plan.s set usage limit/i.test(error?.message||"") || (provider==="tavily"&&statusCode===432);
-  if(exhausted)(state.exhausted??=new Set()).add(provider);
+  if(exhausted){
+    (state.exhausted??=new Set()).add(provider);
+    creditPause.set(provider,Date.now()+CREDIT_RETRY_MS);
+  }
   if (exhausted || [401,403,429].includes(statusCode)) state.disabled[provider]=true;
   if(provider==="serper" && state.disabled.serper)state.disabled.serperImages=true;
   if(exhausted)console.warn("CARMATCH AI: provider credits exhausted",{provider});
@@ -803,8 +833,8 @@ async function querySources(query,state,options){
     });
   };
 
-  serperRows=await runSerper();
-  if(serperRows.length<3)tavilyRows=await runTavily();
+  serperRows=await providerCall(state,"serper",runSerper);
+  if(serperRows.length<3)tavilyRows=await providerCall(state,"tavily",runTavily);
 
   const serperUnavailable = !SERPER_API_KEY || state.disabled.serper || state.paused?.serper;
   const tavilyUnavailable = !TAVILY_API_KEY || state.disabled.tavily || state.paused?.tavily;
@@ -3832,9 +3862,11 @@ async function searchSerperPhotos(car, state) {
   for (const query of queries) {
     let rows = [];
     try {
-      rows = await serperSearch(query, "images", 12, state);
+      rows = await providerCall(state,"serper",async()=>{
+        try{return await serperSearch(query,"images",12,state)}
+        catch(e){recordSearchFailure(state,"serper",e);throw e}
+      });
     } catch (error) {
-      recordSearchFailure(state, "serper", error);
       if ([400, 401, 403, 429].includes(Number(error?.statusCode))) state.disabled.serperImages = true;
       console.warn("CARMATCH AI: image search failed", { car: car.name, statusCode: error?.statusCode || null, message: cleanString(error?.message, 220) });
       if (state?.disabled?.serperImages) break;
@@ -5061,15 +5093,37 @@ function catalogue(input,similar){
  }
  return {cars,sources,outcome:"catalogue",snapshot:"2026-12-27",exactCount:cars.filter(c=>!c.difference).length};
 }
-const cache70=new Map();
+function offlineSearch(state){
+  return (!SERPER_API_KEY||pausedForCredits("serper")||state.disabled.serper||state.paused.serper)&&
+         (!TAVILY_API_KEY||pausedForCredits("tavily")||state.disabled.tavily||state.paused.tavily);
+}
+// Only append eligible catalogue rows. Keep original provenance and avoid colliding source IDs.
+function completeWorld(online,backup){
+  if(!backup||online.cars.length>=3)return online;
+  const cars=[...online.cars],sources=[...online.sources];
+  const key=c=>normalized(canonicalizeBrand(c.brand)+" "+c.model).replaceAll(" ","");
+  for(const row of backup.cars){
+    if(cars.length>=3)break;
+    if(cars.some(c=>key(c)===key(row)))continue;
+    const sourceIds=[];
+    for(const src of backup.sources.filter(s=>row.sourceIds.includes(s.id))){
+      const id="SK"+src.id;
+      sources.push({...src,id});sourceIds.push(id);
+    }
+    cars.push({...row,sourceIds,market:"Slovensko"});
+  }
+  if(cars.length===online.cars.length)return online;
+  return {...online,cars,sources,snapshot:backup.snapshot,exactCount:cars.filter(c=>!c.difference).length};
+}
+const cache71=new Map();
 async function cachedOnline(input,state,world,exact){
  const key=JSON.stringify([input,world,exact]);
- const hit=cache70.get(key);
+ const hit=cache71.get(key);
  if(hit?.expires>Date.now())return hit.data;
  const result=world?await globalSearch(input,state,exact):await searchWithAlternatives(input,state);
- if(result.cars.length===3){
-  if(cache70.size>=40)cache70.delete(cache70.keys().next().value);
-  cache70.set(key,{data:result,expires:Date.now()+300000});
+ if(result.cars.length===3&&!state.exhausted?.size){
+  if(cache71.size>=40)cache71.delete(cache71.keys().next().value);
+  cache71.set(key,{data:result,expires:Date.now()+300000});
  }
  return result;
 }
@@ -5178,8 +5232,12 @@ async function globalSearch(input,state,exact){
  }
  if(!candidates.length)throw new HttpError("Zadaj značku a model.",422,"NO_MODELS");
  const packs=await mapWithConcurrency(candidates,3,async c=>{
+  if(f.budget&&state.worldBackup&&offlineSearch(state))return {c,rows:[],wiki:null};
   const q='"'+c.brand+' '+c.model+'" '+(f.budget?"price EUR ":"")+"specifications "+(f.seats?"seats ":"")+(f.power?"kW ":"")+hint.slice(0,110);
-  const [wiki,results]=await Promise.all([wikiModel(c,state).catch(()=>null),webDown(state)?[]:searchSources(q,state).catch(()=>[])]);
+  const [wiki,results]=await Promise.all([wikiModel(c,state).catch(()=>null),offlineSearch(state)?[]:searchSources(q,state).catch(err=>{
+    if(err.code==="WEB_SEARCH_UNAVAILABLE")state.worldWebError=true;
+    return [];
+  })]);
   const rows=results.filter(s=>vehicleMatchesSource(c,s)&&!isLowTrustSource(s)&&!isSpeculativeSource(s)&&
     (isTrustedVehicleSource(c.brand,s)||/(^|\.)(wikipedia\.org|cars\.com|carsguide\.com\.au|carwale\.com|gaadiwaadi\.com|carandbike\.com|carbuzz\.com|kbb\.com|motortrend\.com)$/.test(sourceHost(s)))&&
     modelMatchesText(c.model,s.title)&&brandMatchesText(c.brand,s.title+" "+s.url)).slice(0,3);
@@ -5187,6 +5245,9 @@ async function globalSearch(input,state,exact){
   return {c,rows,wiki};
  });
  const available=packs.filter(p=>p.rows.length);
+ // Wikipedia descriptions often lack a price. Do not spend AI tokens on absent EUR evidence.
+ if(f.budget&&offlineSearch(state)&&(SERPER_API_KEY||TAVILY_API_KEY)&&!available.some(p=>p.rows.some(r=>/€|\bEUR\b/i.test(r.snippet))))
+   throw new HttpError("Ceny sú dočasne nedostupné.",503,"WORLD_SOURCES_DOWN");
  if(!available.length)throw new HttpError("Skús presný názov modelu.",422,"NO_MODELS");
  const specs=mapWithConcurrency(available,2,p=>wikiSpecs(p.wiki,state).catch(()=>({})));
  let facts=[];
@@ -5233,7 +5294,7 @@ export default async function handler(req, res) {
   res.setHeader?.("Cache-Control","private, no-store");
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v70" });
+    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v71" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -5245,7 +5306,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    unlimited, dailyLimit, backendVersion: "v70",
+    unlimited, dailyLimit, backendVersion: "v71",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -5263,9 +5324,11 @@ export default async function handler(req, res) {
     const exact=world&&requestBody.model?{brand:cleanString(requestBody.make,80),model:cleanString(requestBody.model,90)}:null;
     if(world&&((!!requestBody.make!==!!requestBody.model)||(exact&&(!exact.brand||!exact.model))))throw new HttpError("Vyplň značku aj model.",400,"INVALID_FILTERS");
     const input=normalizeInput(exact?{...requestBody,naturalLanguage:"Detail vozidla"}:requestBody);
-    if(world&&!exact&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)throw new HttpError("Zadaj konkrétny model.",503,"WORLD_AI_REQUIRED");
+    const worldBackup=world&&!exact&&!requestBody.compareCatalogues?catalogue(input,requestBody.similar===true):null;
+    if(world&&!exact&&!worldBackup&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)throw new HttpError("Zadaj konkrétny model.",503,"WORLD_AI_REQUIRED");
     const quick=!world&&requestBody.catalogue===true&&!requestBody.compareCatalogues?catalogue(input,requestBody.similar===true):null;
     state.world=world;
+    state.worldBackup=!!worldBackup;
     const compare=requestBody.compareCatalogues===true;
     const usePool=compare || (!input.filters.brandOrigin&&!input.filters.brand&&simpleCatalogueRequest(input));
     const directPossible=openRequest(broaden(input))||usePool||simpleCatalogueRequest(broaden(input))||plainBudget(input)||plainBudget(broaden(input));
@@ -5291,21 +5354,32 @@ export default async function handler(req, res) {
     remaining = quota.remaining;
 
     let result;
-    if(quick?.cars.length===3||quick&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)result=quick;
+    if(worldBackup&&((offlineSearch(state)&&input.filters.budget)||(!GROQ_API_KEY&&!OPENROUTER_API_KEY))){
+      result=worldBackup;
+    }else if(quick?.cars.length===3||quick&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)result=quick;
     else {
       try {
         result=!world&&usePool?await catalogueComparison(input,state):await cachedOnline(input,state,world,exact);
       } catch(err){
-        if(!quick||!(err instanceof HttpError)||err.statusCode<422)throw err;
-        result=quick;
+        const unavailable=((SERPER_API_KEY||TAVILY_API_KEY)&&offlineSearch(state))||state.worldWebError;
+        if(worldBackup&&["NO_MODELS","WORLD_SOURCES_DOWN","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","WEB_SEARCH_UNAVAILABLE"].includes(err.code)){
+          result=worldBackup;
+          console.info("CARMATCH AI: world catalogue fallback",{reason:err.code,exactCount:result.exactCount});
+        }else if(world&&unavailable&&err.code==="NO_MODELS"){
+          throw new HttpError("Vyhľadávanie je dočasne obmedzené.",503,"WORLD_SOURCES_DOWN");
+        }else{
+          if(!quick||!(err instanceof HttpError)||err.statusCode<422)throw err;
+          result=quick;
+        }
       }
     }
+    if(world&&result.outcome==="world")result=completeWorld(result,worldBackup);
     if(!result.outcome){
       result={...result,cars:result.cars.map(illustrated)};
 
     }
     const partial=result.outcome==="catalogue"?result.exactCount<3:world?
-      result.cars.length<(exact?1:3)||result.cars.some(c=>!c.imageCandidates?.length||!(c.power||c.price||c.lengthMm||c.engine||c.body||c.production)):
+      result.exactCount<3||result.cars.length<(exact?1:3)||result.cars.some(c=>!c.imageCandidates?.length||!(c.power||c.price||c.lengthMm||c.engine||c.body||c.production)):
       !!result.expanded||result.cars.some(c=>!c.imageCandidates?.length);
     let refunded=false;
     if(partial&&consumed){
@@ -5313,7 +5387,7 @@ export default async function handler(req, res) {
       refunded=(await refundSearch(token)).refunded===true;
       if(refunded&&Number.isInteger(remaining))remaining=Math.min(DAILY_LIMIT,remaining+1);
     }
-    if(result.outcome)return json(res,200,{...result,remaining,refunded,unlimited,dailyLimit,backendVersion:"v70"});
+    if(result.outcome)return json(res,200,{...result,remaining,refunded,unlimited,dailyLimit,backendVersion:"v71"});
     result={...result};
 
     if(input.filters.body==="Kabriolet" && state.openCount>=3 && !result.warning)result.warning="Údaje pochádzajú priamo od výrobcov.";
@@ -5326,7 +5400,7 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       
-      unlimited, dailyLimit, backendVersion: "v70",
+      unlimited, dailyLimit, backendVersion: "v71",
       expandedBrands:result.expanded===true,
       warning: result.warning||null,
       message:"Našli sme tri autá.",refunded
@@ -5338,7 +5412,7 @@ export default async function handler(req, res) {
       ["WEB_SEARCH_UNAVAILABLE","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","CURRENT_EU_MODELS_NOT_VERIFIED",
        "FILTER_CANDIDATES_NOT_FOUND","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","FINAL_FILTER_VALIDATION_FAILED"].includes(error.code);
     if(partial)console.info("CARMATCH AI: incomplete comparison",{code:error.code,referenceOnly,count:matches.length});
-    else console.error("CARMATCH AI v70 backend error:", {
+    else console.error("CARMATCH AI v71 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -5360,7 +5434,7 @@ export default async function handler(req, res) {
         message:referenceOnly?"Živú ponuku sa nepodarilo overiť. Zobrazené ceny sú zo staršieho cenníka. Aktuálnu cenu a dostupnosť si over u predajcu."+note:
         "Tri rôzne modely sa nepodarilo overiť. Zobrazujeme verzie s doloženou cenou. Spoľahlivosť motora sme nehodnotili."+note,
         refunded:!!refund.refunded,remaining:refund.refunded&&Number.isInteger(remaining)?Math.min(DAILY_LIMIT,remaining+1):null,
-        unlimited,dailyLimit,backendVersion:"v70"});
+        unlimited,dailyLimit,backendVersion:"v71"});
     }
     let message = "Vyhľadávanie je dočasne nedostupné. Skús to o chvíľu znova.";
     if (code==="CATALOGUE_UNAVAILABLE" || (status===422 && code==="FILTER_NOT_VERIFIED")) message=error.message;
@@ -5393,12 +5467,14 @@ export default async function handler(req, res) {
         `${car.name} (${car.seats} miest, ${car.power}, ${new Intl.NumberFormat("sk-SK").format(car.priceEUR)} €)`
       ).join(", ") + ".";
     }
+    if(code==="WORLD_SOURCES_DOWN")message="Vyhľadávanie vo svete je dočasne obmedzené. Skús to neskôr.";
+    if(code==="NO_MODELS")message="Nenašli sme model podľa zadania.";
     if (consumed) message += refund.refunded ? " Vyhľadávanie sme ti vrátili." : " Vrátenie vyhľadávania sa nepodarilo potvrdiť.";
     return json(res, status, {
       message,
       error: message,
       code,
-      unlimited, dailyLimit, backendVersion: "v70",
+      unlimited, dailyLimit, backendVersion: "v71",
       ...(interrupted ? {searchSummary:{researched:state.researched||0,
         stopReason:code,confirmed:state.confirmed||[]}} : {}),
       ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
@@ -5411,4 +5487,4 @@ export default async function handler(req, res) {
     });
   }
 }
-// END CARMATCH AI v70
+// END CARMATCH AI v71
