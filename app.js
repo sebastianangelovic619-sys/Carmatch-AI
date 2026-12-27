@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v29 • API v69.2
+// CARMATCH AI v30 • API v69.3
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -337,14 +337,14 @@
           for(const v of m.variants)body.append(node("div","card-reason",
             [v.trim,power(v.power),price(v.price)].filter(Boolean).join(" · ")));
           const actions=node("div","card-actions");
-          link(actions,m.priceSource,"Oficiálna cena","card-action card-action-dark");
+          link(actions,m.priceSource,data.referenceOnly?"Zdroj ceny":"Oficiálna cena","card-action card-action-dark");
           link(actions,m.officialUrl,"Výrobca","card-action card-action-soft");
           body.append(actions);
           return article;
         }));
         usage(data.remaining,data.dailyLimit);
-        $("resultsCount").textContent=data.matches.length+" z 3";
-        $("resultsTitle").textContent="Overené verzie";
+        $("resultsCount").textContent=data.referenceOnly?"Dostupnosť nepotvrdená":data.matches.length+" z 3";
+        $("resultsTitle").textContent=data.referenceOnly?"Orientačné ceny z cenníka":"Overené verzie";
         const box=$("resultNotice");
         if(box){box.hidden=false;box.textContent=data.message;}
         section.hidden=false;
