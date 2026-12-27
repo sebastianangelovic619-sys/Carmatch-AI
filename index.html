@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#f7f8fb">
-  <meta name="description" content="Porovnaj tri nové autá podľa svojho rozpočtu, rozmerov a ďalších požiadaviek na slovenskom trhu.">
+  <meta name="theme-color" content="#091019">
+  <meta name="description" content="Porovnaj autá zo Slovenska aj zo sveta alebo vyhľadaj konkrétny model.">
   <title>CARMATCH AI — Nájdi svoje ideálne auto</title>
-  <link rel="stylesheet" href="style.css?v=19">
+  <link rel="stylesheet" href="style.css?v=70">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <script>
     window.CARMATCH_CONFIG = {
@@ -16,73 +16,73 @@
     };
   </script>
   <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script defer src="app.js?v=30"></script>
+  <script defer src="app.js?v=70"></script>
 </head>
 <body>
 <div class="page-shell">
   <header class="site-header">
-    <div class="brand-mark" aria-label="CARMATCH AI">
-      <span class="brand-main">CAR<span>MATCH</span></span><span class="brand-ai"> AI</span>
-    </div>
-    <div class="brand-subline">Inteligentné vyhľadávanie áut</div>
+    <strong class="logo">CAR<span>MATCH</span> <b>AI</b></strong>
+    <div id="usageCount"></div>
   </header>
   <main>
-    <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-glow hero-glow-one"></div><div class="hero-glow hero-glow-two"></div>
-      <div class="hero-content">
-        <div class="hero-kicker"><span></span> AI CAR SEARCH</div>
-        <h1 id="hero-title">Nájdi svoje<br><em>ideálne auto.</em></h1>
-        <p class="hero-text">Napíš, čo od auta očakávaš. CARMATCH AI preverí slovenskú ponuku a vyberie tri autá na porovnanie.</p>
-        <noscript>Na vyhľadávanie zapni JavaScript.</noscript>
-        <form class="search-card" id="searchForm" novalidate>
-          <div class="search-label-row">
-            <label for="aiRequest">Aké auto hľadáš?</label>
-            <span id="charCount">0 / 1000</span>
+    <section class="intro">
+      <h1>Aké auto <em>hľadáš?</em></h1>
+      <p>Porovnaj tri modely alebo objav konkrétne auto zo sveta.</p>
+    </section>
+    <section class="search">
+      <form id="searchForm" novalidate>
+        <div class="tabs">
+          <label><input type="radio" name="scope" value="sk" checked>Slovensko</label>
+          <label><input type="radio" name="scope" value="world">Celý svet</label>
+        </div>
+        <div id="international" hidden>
+          <label class="opt"><input type="checkbox" id="single">Hľadám konkrétny model</label>
+          <div class="filter-grid" hidden id="identity">
+            <label>Značka<input id="make" maxlength="80" placeholder="Nissan"></label>
+            <label>Model<input id="model" maxlength="90" placeholder="Skyline GT-R"></label>
           </div>
-          <textarea id="aiRequest" rows="5" maxlength="1000" placeholder="Chcem nové SUV do 60 000 €, 5 miest, 4x4, aspoň 180 kW a kufor aspoň 550 l." autocomplete="off"></textarea>
-          <div class="example-row" aria-label="Príklady zadania">
-            <button type="button" class="example-chip" data-example="Nové SUV do 60 000 €, 5 miest, 4x4 a kufor aspoň 550 l.">SUV do 60k</button>
-            <button type="button" class="example-chip" data-example="Športové kombi do 70 000 €, minimálne 180 kW, pohodlné na dlhé cesty.">Športové kombi</button>
-            <button type="button" class="example-chip" data-example="Prémiové auto do 50 000 €, 5 miest, nízka údržba a kvalitný interiér.">Prémiové</button>
-          </div>
-          <details class="advanced-filters filters-details" id="advanced">
+          <small>Aj staršie modely a zahraničné trhy. Rozpočet v eurách platí len pre ceny v eurách.</small>
+        </div>
+        <div id="general">
+          <div class="row"><label for="aiRequest">Čo od auta očakávaš?</label><small id="charCount"></small></div>
+          <textarea id="aiRequest" rows="3" maxlength="1000" placeholder="Napríklad sedemmiestne SUV do 70 000 € s výkonom nad 150 kW."></textarea>
+          <div class="examples"><button type="button" class="example-chip"></button><button type="button" class="example-chip"></button><button type="button" class="example-chip"></button></div>
+        </div>
+        <details class="advanced-filters filters-details" id="advanced">
             <summary><span>Spresniť výber</span><span class="summary-note">voliteľné</span><span class="summary-arrow">+</span></summary>
             <div class="filter-grid">
               <label class="field"><span>Rozpočet (€)</span><input id="budget" type="number" min="1" inputmode="numeric" placeholder="60000"></label>
               <label class="field"><span>Min. počet miest</span><input id="seats" type="number" min="1" max="9" inputmode="numeric" placeholder="5"></label>
               <label class="field"><span>Min. výkon (kW)</span><input id="power" type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="180"></label>
-              <label class="field"><span>Min. kufor (l)</span><input id="trunk" type="number" min="1" inputmode="numeric" placeholder="600"></label>
+              <label class="field"><span>Min. objem kufra (l)</span><input id="trunk" type="number" min="1" inputmode="numeric" placeholder="600"></label>
               <label class="field"><span>Pohon</span><select id="drive"><option value="">Ľubovoľný</option><option>4x4</option><option>4x2</option><option value="FWD">Predný</option><option value="RWD">Zadný</option></select></label>
               <label class="field"><span>Palivo</span><select id="fuel"><option value="">Ľubovoľné</option><option>Benzín</option><option>Diesel</option><option>Hybrid</option><option>Elektrické</option><option>Plug-in hybrid</option></select></label>
-              <label class="field"><span>Karoséria</span><select id="body"><option value="">Ľubovoľná</option><option>SUV</option><option>Kombi</option><option>Sedan</option><option>Hatchback</option><option>Kupé</option><option>MPV</option></select></label>
+              <label class="field"><span>Karoséria</span><select id="body"><option value="">Ľubovoľná</option><option>SUV</option><option>Kombi</option><option>Sedan</option><option>Hatchback</option><option>Kupé</option><option>MPV</option><option>Kabriolet</option></select></label>
               <label class="field"><span>Prevodovka</span><select id="transmission"><option value="">Ľubovoľná</option><option>Automat</option><option>Manuál</option></select></label>
-              <label class="field"><span>Max. WLTP (l/100 km)</span><input id="maxConsumption" type="number" step="0.1" min="0.1" inputmode="decimal" placeholder="7,5"></label>
-              <label class="field"><span>Vzhľad</span><select id="style"><option value="">Ľubovoľný</option><option>Športový</option><option>Elegantný</option><option>Luxusný</option></select></label>
+              <label class="field"><span>Max. spotreba WLTP (l/100 km)</span><input id="maxConsumption" type="number" step="0.1" min="0.1" inputmode="decimal" placeholder="7,5"></label>
+              <label class="field"><span>Preferovaný štýl</span><select id="style"><option value="">Ľubovoľný</option><option>Športový</option><option>Elegantný</option><option>Luxusný</option></select></label>
               <label class="field"><span>Max. dĺžka (m)</span><input id="length" type="text" inputmode="decimal" placeholder="4,850" maxlength="6"></label>
               <label class="field"><span>Modelový rok od</span><input id="year" type="number" min="2000" inputmode="numeric" placeholder="2026"></label>
-              <label class="field field-wide"><span>Nechcené značky</span><input id="avoidBrands" maxlength="500" placeholder="Dacia, BMW"></label>
+              <label class="field field-wide"><span>Vynechať značky</span><input id="avoidBrands" maxlength="500" placeholder="Dacia, BMW"></label>
             </div>
           </details>
-          <button type="submit" class="search-button" id="searchButton" disabled>
-            <span class="button-icon">⌕</span><span class="button-label">Nájsť moje auto</span><span class="button-arrow">→</span>
-          </button>
-          <div id="helperText" class="helper-text">Vyplnené filtre majú prednosť. Ak chýbajú tri overené autá, doplníme aj iné značky v rámci jedného pokusu.</div>
-          <div id="status" class="status" role="status" aria-live="polite"></div>
-          <div class="usage-info"><span id="usageCount"></span><span><strong id="remainingSearches"></strong></span></div>
-          <div class="trust-row"><span><i></i>3 odporúčania</span><span><i></i>Slovenský trh</span><span><i></i>Zdroje cien</span></div>
-        </form>
-      </div>
+        <div id="domestic">
+          <label class="opt"><input id="online" type="checkbox">Hľadať priamo na webe</label>
+          <label id="similarRow" class="opt"><input id="similar" type="checkbox" checked>Doplniť aj autá nad rozpočet alebo s nižším výkonom</label>
+        </div>
+        <button id="searchButton" type="submit" disabled><span class="button-label">Porovnať autá</span><span aria-hidden="true">→</span></button>
+        <div id="status" role="status" aria-live="polite"></div>
+        <div class="row actions"><small>Filtre majú prednosť pred textom.</small><button type="reset">Vymazať</button></div>
+        <noscript>Na vyhľadávanie zapni JavaScript.</noscript>
+      </form>
     </section>
-    <section class="results-section" id="resultsSection" hidden aria-labelledby="resultsTitle">
-      <div class="section-heading">
-        <div><div class="section-kicker">VÝSLEDOK VYHĽADÁVANIA</div><h2 id="resultsTitle">Autá pre teba</h2></div>
-        <div class="result-count" id="resultsCount"></div>
-      </div>
-      <p class="selection-note" id="resultNotice" hidden></p>
-      <div class="results-grid" id="results"></div>
+    <section id="resultsSection" hidden aria-labelledby="resultsTitle">
+      <div class="row"><h2 id="resultsTitle">Výsledky</h2><a href="#searchForm">Upraviť výber ↑</a></div>
+      <p id="resultNotice"></p>
+      <div id="results"></div>
     </section>
   </main>
-  <footer class="site-footer"><div>CARMATCH AI</div><div>Pred kúpou si over výbavu a cenu u predajcu.</div></footer>
+  <footer>Pred kúpou si over cenu a výbavu u predajcu. <a href="credits.json">Zdroje fotografií</a></footer>
 </div>
 </body>
 </html>
