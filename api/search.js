@@ -1,6 +1,6 @@
 "use strict";
 
-// CARMATCH AI v69.2. Unlimited only in test deployments.
+// CARMATCH AI v69.3. Unlimited only in test deployments.
 const DAILY_LIMIT = 5;
 const unlimited = ["preview", "development"].includes(process.env.VERCEL_ENV);
 const dailyLimit = unlimited ? null : DAILY_LIMIT;
@@ -4174,6 +4174,7 @@ async function openEntry(key,state){
     }
     requireFact(links.size===1,"MINI list link");
     [pdf]=links;
+    state.miniListUrl=pdf;
     extra=await readList(pdf,state);
   }
   if(key==="mg")extra=openText(await catalogueBytes(openPages.roadster,state,3000000,false));
@@ -4185,18 +4186,66 @@ async function openEntry(key,state){
     url:link,liveVerified:true,liveSaleEvidence:link===url,snippet:link===row.tech?name+" roadster":link===url&&pdf?name:[name,row.trim,row.power,row.price].filter(Boolean).join(" | ")}));
   return {car,candidate:{brand:row.brand,model:row.model},sources};
 }
+// Price references are isolated from the live candidate set and never unlock a paid success.
+const recentLists=new Map();
+const miniReference={
+  checked:"2026-12-27", label:"Cenník od 1. 7. 2026",
+  car:{name:"MINI Cooper Cabrio",brand:"MINI",model:"Cooper Cabrio",body:"Kabriolet",transmission:"Automatická",
+    officialUrl:openPages.mini,
+    priceSource:"https://www.mini.sk/content/dam/MINI/marketDSM_SK/mini_sk/Pricelist/pricelist-july-september/F67_MINI_cennik_Cabrio.pdf.asset.1784708437418.pdf",
+    variants:[["C",120,163,30500],["S",150,204,34750],["JCW",170,231,42800]]
+      .map(([trim,kw,ps,eur])=>({trim,power:kw+" kW",ps,price:eur+" €"}))}
+};
+function catalogueReference(key,error,f,now=Date.now()){
+  const unavailable=isTimeoutError(error)||/^(fetch failed|catalogue HTTP (403|408|429|5\d\d))$/i.test(error?.message||"");
+  if(!unavailable||!preferredBrand(key,f)||brandIsAvoided(key,f.avoid))return null;
+  const item=recentLists.get(key) || (key==="mini"?miniReference:null);
+  if(!item||item.invalid)return null;
+  const age=now-Date.parse(item.checked);
+  if(!Number.isFinite(age)||age<0||age>=(item===miniReference?30:1)*86400000)return null;
+  const c=item.car;
+  const variants=(c.variants||[c]).filter(v=>{
+    if(!parsePowerKw(v.power)||!(parseNumeric(v.price)>0))return false;
+    try{validateFilters([{...c,...v}],f);return true;}
+    catch(err){if(err.code==="FILTER_NOT_VERIFIED")return false;throw err;}
+  }).map(({trim,power,price,ps})=>({trim,power,price,ps}));
+  if(!variants.length)return null;
+  return {name:c.name+" · "+item.label,officialUrl:c.officialUrl,priceSource:c.priceSource,
+    live:false,checkedAt:item.checked,variants};
+}
+async function loadConvertible(key,state){
+  try{
+    const entry=await openEntry(key,state);
+    const car=entry.car;
+    if(car.priceSource&&parseNumeric(car.price)>0){
+      const checked=new Date().toISOString();
+      recentLists.set(key,{checked,label:"Údaje z "+new Date(checked).toLocaleDateString("sk-SK"),car:structuredClone(car)});
+    }
+    return entry;
+  }catch(err){
+    // Never use earlier prices after withdrawal, a missing page or a changed document.
+    if(!isTimeoutError(err)&&! /^(fetch failed|catalogue HTTP (403|408|429|5\d\d))$/i.test(err.message||""))
+      recentLists.set(key,{invalid:true});
+    throw err;
+  }
+}
 async function openEntries(input,state,prepared){
+  const references=[];
   const jobs=state.openJobs??=new Map();
   const result=[...prepared],f=input.filters;
   const seen=new Set(result.map(e=>normalized(e.car.name)));
   const ids=["mini","porsche","bmw","mg"].filter(key=>preferredBrand(key,f)&&!brandIsAvoided(key,f.avoid));
   const checked=await Promise.allSettled(ids.map(key=>{
-    if(!jobs.has(key))jobs.set(key,openEntry(key,state));
+    if(!jobs.has(key))jobs.set(key,loadConvertible(key,state));
     return jobs.get(key);
   }));
   for(const [i,r] of checked.entries()){
     if(r.status!=="fulfilled"){
       if(r.reason?.code==="REQUEST_TIME_BUDGET_EXHAUSTED")throw r.reason;
+      if(state.acceptSummary){
+        const reference=catalogueReference(ids[i],r.reason,f);
+        if(reference&& (ids[i]!=="mini"||!state.miniListUrl||state.miniListUrl===reference.priceSource))references.push(reference);
+      }
       console.info("CARMATCH AI: convertible source skipped",{key:ids[i],reason:cleanString(r.reason?.message,70)});
       continue;
     }
@@ -4219,6 +4268,9 @@ async function openEntries(input,state,prepared){
   state.openMatches=result.filter(({car})=>car.currentModelVerified&&car.priceSource&&car.officialUrl&&parseNumeric(car.price)>0)
     .map(({car})=>({name:car.name,officialUrl:car.officialUrl,priceSource:car.priceSource,
       variants:(car.variants||[car]).map(({trim,power,price,ps})=>({trim,power,price,ps}))}));
+  if(!state.openMatches.length && references.length){
+    state.references=references.slice(0,2);
+  }else state.references=[];
   state.openCount=result.length;
   console.info("CARMATCH AI: verified convertible offers",{verified:result.length});
   return result.slice(0,3);
@@ -4291,6 +4343,11 @@ async function buildCars(input, state, prepared=[]) {
       const lockedCandidates = [...verifiedByKey.values()].map(item => item.candidate);
       const queuedCandidates = [...candidateQueue];
       const directory=useDirectory(state);
+      if(directory && input.filters.body==="Kabriolet"){
+        // Still check the first two batches of new candidates against official sources.
+        if((state.openBatches||0)>=2)break;
+        state.openBatches=(state.openBatches||0)+1;
+      }
       if(directory && !(GROQ_API_KEY||OPENROUTER_API_KEY))throw state.webError||new HttpError("Vyhľadávanie nedostupné",503,"WEB_SEARCH_UNAVAILABLE");
       const proposedResult = await generateAI(
         candidatePrompt(input, generalSources, rejected, lockedCandidates, queuedCandidates, CANDIDATE_BATCH_SIZE)+
@@ -4717,7 +4774,7 @@ async function buildCars(input, state, prepared=[]) {
 export default async function handler(req, res) {
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v69.2" });
+    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v69.3" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -4729,7 +4786,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    unlimited, dailyLimit, backendVersion: "v69.2",
+    unlimited, dailyLimit, backendVersion: "v69.3",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -4780,13 +4837,19 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       
-      unlimited, dailyLimit, backendVersion: "v69.2",
+      unlimited, dailyLimit, backendVersion: "v69.3",
       expandedBrands:result.expanded===true,
       warning: result.warning||null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v69.2 backend error:", {
+    const referenceOnly=!!state.references?.length&&!state.openMatches?.length;
+    const matches=referenceOnly?state.references:state.openMatches;
+    const partial=state.acceptSummary&&matches?.length>0&&matches.length<3&&error instanceof HttpError&&
+      ["WEB_SEARCH_UNAVAILABLE","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","CURRENT_EU_MODELS_NOT_VERIFIED",
+       "FILTER_CANDIDATES_NOT_FOUND","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","FINAL_FILTER_VALIDATION_FAILED"].includes(error.code);
+    if(partial)console.info("CARMATCH AI: incomplete comparison",{code:error.code,referenceOnly,count:matches.length});
+    else console.error("CARMATCH AI v69.3 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -4802,13 +4865,13 @@ export default async function handler(req, res) {
     const status = error instanceof HttpError ? error.statusCode : 500;
     const code = error instanceof HttpError ? error.code : "BACKEND_ERROR";
     const verification = ["CURRENT_EU_MODELS_NOT_VERIFIED","FILTER_CANDIDATES_NOT_FOUND","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","FINAL_FILTER_VALIDATION_FAILED"].includes(code);
-    if(state.acceptSummary && state.openMatches?.length>0 && state.openMatches.length<3 &&
-       (verification||["WEB_SEARCH_UNAVAILABLE","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED"].includes(code))){
+    if(partial){
       const note=unlimited?"":refund.refunded?" Pokus sme ti vrátili.":" Vrátenie pokusu sa nepodarilo potvrdiť.";
-      return json(res,200,{outcome:"incomplete",code:"INSUFFICIENT_VERIFIED_MODELS",matches:state.openMatches,
-        message:"Tri rôzne modely sa nepodarilo overiť. Zobrazujeme verzie s doloženou cenou. Spoľahlivosť motora sme nehodnotili."+note,
+      return json(res,200,{outcome:"incomplete",code:"INSUFFICIENT_VERIFIED_MODELS",matches,referenceOnly,
+        message:referenceOnly?"Živú ponuku sa nepodarilo overiť. Zobrazené ceny sú zo staršieho cenníka. Aktuálnu cenu a dostupnosť si over u predajcu."+note:
+        "Tri rôzne modely sa nepodarilo overiť. Zobrazujeme verzie s doloženou cenou. Spoľahlivosť motora sme nehodnotili."+note,
         refunded:!!refund.refunded,remaining:refund.refunded&&Number.isInteger(remaining)?Math.min(DAILY_LIMIT,remaining+1):null,
-        unlimited,dailyLimit,backendVersion:"v69.2"});
+        unlimited,dailyLimit,backendVersion:"v69.3"});
     }
     let message = "Vyhľadávanie je dočasne nedostupné. Skús to o chvíľu znova.";
     if (code==="CATALOGUE_UNAVAILABLE" || (status===422 && code==="FILTER_NOT_VERIFIED")) message=error.message;
@@ -4846,7 +4909,7 @@ export default async function handler(req, res) {
       message,
       error: message,
       code,
-      unlimited, dailyLimit, backendVersion: "v69.2",
+      unlimited, dailyLimit, backendVersion: "v69.3",
       ...(interrupted ? {searchSummary:{researched:state.researched||0,
         stopReason:code,confirmed:state.confirmed||[]}} : {}),
       ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
@@ -4859,4 +4922,4 @@ export default async function handler(req, res) {
     });
   }
 }
-// END CARMATCH AI v69.2
+// END CARMATCH AI v69.3
