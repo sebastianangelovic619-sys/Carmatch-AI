@@ -1,7 +1,8 @@
 "use strict";
 
-// CARMATCH AI v72. Unlimited only in test deployments.
+// CARMATCH AI v73. Unlimited only in test deployments.
 const DAILY_LIMIT = 5;
+const trace=process.env.CARMATCH_DEBUG==="1"?console.info.bind(console):()=>{};
 const unlimited = ["preview", "development"].includes(process.env.VERCEL_ENV);
 const dailyLimit = unlimited ? null : DAILY_LIMIT;
 const MAX_QUERY_LENGTH = 1000;
@@ -28,14 +29,14 @@ const OFFICIAL_PAGE_TIMEOUT_MS = 12000;
 const OFFICIAL_PAGE_CHECK_CONCURRENCY = 3;
 // Do not stop while a usable replacement candidate is still waiting in the queue.
 // A single request may need to reject several discontinued or non-Slovak models.
-const MAX_CANDIDATE_ATTEMPTS = 12;
-const CANDIDATE_BATCH_SIZE = 8;
-const MAX_CANDIDATE_RESEARCH = 24;
+const MAX_CANDIDATE_ATTEMPTS = 3;
+const CANDIDATE_BATCH_SIZE = 5;
+const MAX_CANDIDATE_RESEARCH = 8;
 const MAX_CANDIDATE_RESEARCH_PER_ATTEMPT = 4;
 const MARKET_SOURCES_PER_CAR = 4;
 const TECHNICAL_SOURCES_PER_CAR = MAX_SOURCES_PER_CAR - MARKET_SOURCES_PER_CAR;
 const MAX_OFFICIAL_PAGE_BYTES = 1_300_000;
-const REQUEST_BUDGET_MS = Math.max(45000, Math.min(250000, Number(process.env.CARMATCH_REQUEST_BUDGET_MS) || 85000));
+const REQUEST_BUDGET_MS = Math.max(45000, Math.min(85000, Number(process.env.CARMATCH_REQUEST_BUDGET_MS) || 52000));
 const REQUEST_SAFETY_BUFFER_MS = 12000;
 
 const SUPABASE_URL = String(process.env.SUPABASE_URL || "").replace(/\/+$/, "");
@@ -128,7 +129,7 @@ function parseNumeric(value) {
 
 function normalizeFilters(input) {
   const source = input && typeof input === "object" && !Array.isArray(input) ? input : {};
-  const keys = ["budget", "seats", "power", "trunk", "drive", "fuel", "body", "style", "length", "year", "avoid", "brandOrigin", "transmission", "maxConsumption"];
+  const keys = ["brand","model","budget", "seats", "power", "trunk", "drive", "fuel", "body", "style", "length", "year", "avoid", "brandOrigin", "transmission", "maxConsumption"];
   const filters = {};
   for (const key of keys) {
     const value = source[key];
@@ -289,7 +290,7 @@ function normalizeInput(body) {
   if (!naturalLanguage && !Object.keys(filters).length) {
     throw new HttpError("Zadaj požiadavku alebo nastav aspoň jeden filter.", 400, "EMPTY_SEARCH");
   }
-  return { naturalLanguage, filters };
+  return deriveLimits({ naturalLanguage, filters, ...(explicit.brand?{forceBrand:true}:{}) },explicit);
 }
 
 function safeHttpsUrl(value) {
@@ -783,12 +784,12 @@ async function querySources(query,state,options){
       succeeded++;
       return rows || [];
     } catch (error) {
-      if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
+      if (["REQUEST_TIME_BUDGET_EXHAUSTED","AI_UNAVAILABLE"].includes(error?.code)) throw error;
       recordSearchFailure(state, "serper", error);
-      console.warn("CARMATCH AI: Serper search failed", {
+      trace("CARMATCH AI: Serper search failed", {
         statusCode: Number(error?.statusCode) || null,
         code: error?.code || null,
-        message: cleanString(error?.message, 250)
+        message: error?.name||"Service error"
       });
       return [];
     }
@@ -806,7 +807,7 @@ async function querySources(query,state,options){
         succeeded++;
         return rows || [];
       } catch (error) {
-        if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
+        if (["REQUEST_TIME_BUDGET_EXHAUSTED","AI_UNAVAILABLE"].includes(error?.code)) throw error;
         recordSearchFailure(state, "tavily", error);
         const timedOut = isTimeoutError(error);
         const statusCode = Number(error?.statusCode) || (timedOut ? 504 : null);
@@ -823,12 +824,12 @@ async function querySources(query,state,options){
           timedOut,
           timeoutMs: Number(error?.timeoutMs) || (options.deep === true ? TAVILY_DEEP_TIMEOUT_MS : TAVILY_BASIC_TIMEOUT_MS),
           pausedForThisRequest: state.paused.tavily === true,
-          message: cleanString(error?.message, 250)
+          message: error?.name||"Service error"
         };
         if (firstPause) {
-          console.warn("CARMATCH AI: Tavily failed; pausing Tavily for the remainder of this request", logData);
+          trace("CARMATCH AI: Tavily failed; pausing Tavily for the remainder of this request", logData);
         } else if (!pauseForRequest) {
-          console.warn("CARMATCH AI: Tavily search failed", logData);
+          trace("CARMATCH AI: Tavily search failed", logData);
         }
         return [];
       }
@@ -862,7 +863,7 @@ async function querySources(query,state,options){
     if (output.length >= 16) break;
   }
 
-  console.info("CARMATCH AI: web source search", {
+  trace("CARMATCH AI: web source search", {
     mode: options.deep === true ? "deep-fallback" : "standard",
     serper: serperRows.length,
     tavily: tavilyRows.length,
@@ -994,6 +995,10 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
   ];
 
   const request = async (responseFormat, mode = "normal") => {
+    if(state){
+      if((state.aiCalls||0)>=6)throw new HttpError("Vyhľadávanie je dočasne obmedzené.",503,"AI_UNAVAILABLE");
+      state.aiCalls=(state.aiCalls||0)+1;
+    }
     const messages = mode === "plain"
       ? [
           {
@@ -1037,7 +1042,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
         providerTimeout
       );
     } catch (error) {
-      if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
+      if (["REQUEST_TIME_BUDGET_EXHAUSTED","AI_UNAVAILABLE"].includes(error?.code)) throw error;
       const wrapped = new Error(`AI poskytovateľ ${provider} neodpovedal: ${cleanString(error?.message, 250)}`);
       wrapped.statusCode = 503;
       wrapped.provider = provider;
@@ -1123,6 +1128,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
   try {
     return await request(structuredFormat, "schema");
   } catch (schemaError) {
+    if(schemaError.rawError==="json_validate_failed"||/failed to validate json|json_validate_failed/i.test(schemaError.message||""))throw schemaError;
     if(/truncated|max completion tokens reached/i.test(schemaError?.message||"")){
       if(maxTokens<MAX_AI_OUTPUT_TOKENS && !state?.expandedCompletion){
         if(state)state.expandedCompletion=true;
@@ -1136,7 +1142,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
       throw schemaError;
     }
 
-    console.warn("CARMATCH AI: structured JSON schema failed; trying JSON Object mode", {
+    trace("CARMATCH AI: structured JSON schema failed; trying JSON Object mode", {
       provider,
       model,
       statusCode: Number(schemaError?.statusCode) || null,
@@ -1163,7 +1169,7 @@ async function callChat(provider, apiKey, model, prompt, maxTokens, schema, sche
 
       // Some providers reject JSON Object mode. One final plain request is
       // allowed only for non-rate-limit format errors.
-      console.warn("CARMATCH AI: JSON Object mode failed; retrying without response_format", {
+      trace("CARMATCH AI: JSON Object mode failed; retrying without response_format", {
         provider,
         model,
         statusCode: Number(jsonObjectError?.statusCode) || null,
@@ -1194,21 +1200,20 @@ function retryDelayMs(error) {
   return m ? Math.ceil(+m[1]*(m[2].toLowerCase()==="ms"?1:1000)) : null;
 }
 
-async function groqWithRetry(model,prompt,maxTokens,schema,schemaName,state) {
-  if((state?.groqWait?.get(model)||0)>Date.now())throw Object.assign(Error("TPM cooldown"),{statusCode:429});
-  const send = () => callChat("groq",GROQ_API_KEY,model,prompt,maxTokens,schema,schemaName,state);
-  try { return await send(); }
-  catch (error) {
-    if (error.statusCode!==429 || !state) throw error;
-    const wait = retryDelayMs(error);
-    if(wait>5000)(state.groqWait??=new Map()).set(model,Date.now()+wait);
-    const used = state.retryWaitMs || 0;
-    if (wait===null || wait>5000 || used+wait+150>6500 ||
-        remainingRequestMs(state)<=REQUEST_SAFETY_BUFFER_MS+AI_TIMEOUT_MS+wait+150) throw error;
-    state.retryWaitMs=used+wait+150;
-    console.info("CARMATCH AI: short rate limit retry",{model,waitMs:wait+150});
-    await new Promise(resolve=>setTimeout(resolve,wait+150));
-    return send();
+// No blind retry on token exhaustion. Skip the shared GPT-OSS quota on this
+// instance for the provider's stated window. Other providers remain available.
+const modelPause=new Map();
+async function requestGroq(model,prompt,maxTokens,schema,schemaName,state) {
+  const group=/gpt-oss-(120|20)b/i.test(model)?"oss":model;
+  if((modelPause.get(group)||0)>Date.now()||state?.pausedModels?.has(group))
+    throw Object.assign(Error("TPM cooldown"),{statusCode:429});
+  try {return await callChat("groq",GROQ_API_KEY,model,prompt,maxTokens,schema,schemaName,state)}
+  catch(e){
+    if(isRateLimitError(e)){
+      if(state)(state.pausedModels??=new Set()).add(group);
+      modelPause.set(group,Date.now()+Math.min(120000,Math.max(1000,(retryDelayMs(e)??15000)+150)));
+    }
+    throw e;
   }
 }
 
@@ -1228,17 +1233,17 @@ async function generateAI(prompt, options = {}) {
     let groqTpmLimited = false;
     for (const model of models) {
       if (groqTpmLimited && /gpt-oss-20b/i.test(model)) {
-        console.warn("CARMATCH AI: skipping GPT-OSS 20B after shared Groq TPM limit", { model });
+        trace("CARMATCH AI: skipping GPT-OSS 20B after shared Groq TPM limit", { model });
         continue;
       }
       try {
-        const result = await groqWithRetry(model,prompt,maxTokens,schema,schemaName,options.state);
-        console.info("CARMATCH AI: model accepted", { provider: "groq", model });
+        const result = await requestGroq(model,prompt,maxTokens,schema,schemaName,options.state);
+        trace("CARMATCH AI: model accepted", { provider: "groq", model });
         return result;
       } catch (error) {
-        if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
+        if (["REQUEST_TIME_BUDGET_EXHAUSTED","AI_UNAVAILABLE"].includes(error?.code)) throw error;
         errors.push(`Groq ${model}: ${cleanString(error?.message, 250)}`);
-        console.error("CARMATCH AI: Groq model failed", {
+        trace("CARMATCH AI: Groq model failed", {
           model,
           statusCode: Number(error?.statusCode) || null,
           code: error?.rawError || error?.code || null,
@@ -1248,7 +1253,7 @@ async function generateAI(prompt, options = {}) {
           rateLimited: isRateLimitError(error),
           usage: error?.usage || null,
           previousJsonErrors: error?.previousJsonErrors || undefined,
-          message: cleanString(error?.message, 300)
+          message: error?.name||"Provider error"
         });
         if (isRateLimitError(error) && /tokens per minute|\bTPM\b/i.test(String(error?.message || ""))) {
           groqTpmLimited = true;
@@ -1264,19 +1269,19 @@ async function generateAI(prompt, options = {}) {
     for (const model of models) {
       try {
         const result = await callChat("openrouter", OPENROUTER_API_KEY, model, prompt, maxTokens, schema, schemaName, options.state || null);
-        console.info("CARMATCH AI: model accepted", { provider: "openrouter", model });
+        trace("CARMATCH AI: model accepted", { provider: "openrouter", model });
         return result;
       } catch (error) {
-        if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
+        if (["REQUEST_TIME_BUDGET_EXHAUSTED","AI_UNAVAILABLE"].includes(error?.code)) throw error;
         errors.push(`OpenRouter ${model}: ${cleanString(error?.message, 250)}`);
-        console.error("CARMATCH AI: OpenRouter model failed", {
+        trace("CARMATCH AI: OpenRouter model failed", {
           model,
           statusCode: Number(error?.statusCode) || null,
           code: error?.rawError || error?.code || null,
           type: error?.rawType || null,
           requestMode: error?.requestMode || null,
           previousJsonErrors: error?.previousJsonErrors || undefined,
-          message: cleanString(error?.message, 300)
+          message: error?.name||"Provider error"
         });
         if ([401, 403].includes(Number(error?.statusCode))) break;
       }
@@ -1452,11 +1457,11 @@ async function fromManufacturer(c,state){
     return verified?.liveVerified && !verified.liveUnavailable?verified:null;
   });
   const result=pages.filter(Boolean);
-  console.info("CARMATCH AI: direct Slovak model discovery",{brand:c.brand,model:c.model,links:matches.length,verified:result.length});
+  trace("CARMATCH AI: direct Slovak model discovery",{brand:c.brand,model:c.model,links:matches.length,verified:result.length});
   return result;
 }
 function useDirectory(state){
-  return webDown(state) && (!!state.exhausted?.size||(!SERPER_API_KEY&&!TAVILY_API_KEY));
+  return webDown(state);
 }
 
 
@@ -1697,7 +1702,7 @@ function sourceScore(candidate, source) {
   if (isOfficialManufacturerSource(candidate.brand, source)) score += 22;
   if (isEuropeanManufacturerSource(candidate.brand, source)) score += 14;
   if (hasCurrentSalePhrase(body)) score += 22;
-  if (isExplicitModelUnavailable(body)) score += 50;
+  if (isExplicitModelUnavailable(body)) score -= 100;
   if (isProductPagePath(source.url, candidate.model)) score += 7;
   if (source.liveVerified) score += 30;
   if (/technical|specification|price list|configurator|model overview|dimensions|wltp|technical data/.test(title + " " + body)) score += 5;
@@ -2202,44 +2207,6 @@ function simpleCatalogueRequest(input){
   const text=normalized(raw).replace(/(\d)(kw|k|eur)\b/g,"$1 $2");
   return !text || text.split(" ").every(w=>/^(?:\d+|suv|miestne|miestny|miest|osob|sedadiel|do|eur|k|tisic|nad|kw|aspon|od|s|a|pre|vykon|vykonom|chcem|hladam|rodinne|nove|auto|pohodlnym|interierom|pohodlny|interier)$/.test(w));
 }
-async function searchWithAlternatives(input,state){
-  const f=input.filters;
-  if(f.brandOrigin!=="Germany"&&!f.brand)return buildCars(input,state);
-  // Reserve part of this same request for direct manufacturer lookups.
-  const deadline=state.deadlineAt;
-  const relaxed=broaden(input);
-  const direct=simpleCatalogueRequest(relaxed)||plainBudget(relaxed)||openRequest(relaxed);
-  if(direct)state.deadlineAt-=Math.min(48000,Math.max(0,remainingRequestMs(state)-32000));
-  try {
-    try{return await buildCars(input,state);}
-    finally{state.deadlineAt=deadline;}
-  }
-  catch(error){
-    const interruption=["WEB_SEARCH_UNAVAILABLE","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED"].includes(error.code);
-    if(interruption&&!direct&&!(error.code==="WEB_SEARCH_UNAVAILABLE"&&useDirectory(state)))throw error;
-    if(interruption&&direct)state.interruption=error;
-    if(!interruption&&!["FILTER_CANDIDATES_NOT_FOUND","CURRENT_EU_MODELS_NOT_VERIFIED","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","FINAL_FILTER_VALIDATION_FAILED"].includes(error.code))throw error;
-    assertRequestBudget(state,"alternative_brands");
-    const wider=relaxed;
-    const saved=[...(state.preferredEntries?.values()||[])].filter(e=>e.car);
-    console.info("CARMATCH AI: automatic brand expansion",{reason:error.code,retained:saved.map(e=>e.car.name),filters:wider.filters});
-    const result=simpleCatalogueRequest(wider)
-      ? await catalogueComparison(wider,state,saved,f)
-      : await buildCars(wider,state,saved);
-    validateFilters(result.cars,wider.filters);
-    const cars=result.cars.map(car=>({...car,alternativeBrand:!preferredBrand(car.brand,f)}))
-      .sort((a,b)=>Number(a.alternativeBrand)-Number(b.alternativeBrand));
-    const expanded=cars.some(c=>c.alternativeBrand);
-    const comfort=/pohodln\w* interier/.test(normalized(wider.naturalLanguage));
-    if(interruption)return {...result,cars,expanded,warning:
-      "Online vyhľadávanie sa prerušilo. Použili sme overené údaje výrobcov."+
-      (expanded?" Výber obsahuje aj iné značky.":"")+(comfort?" Pohodlie interiéru si over pri skúšobnej jazde.":"")};
-    return {...result,cars,expanded,warning:expanded?
-      "Nepodarilo sa overiť tri autá pôvodného výberu, preto sme doplnili aj iné značky. Ostatné filtre zostali zachované."+
-      (comfort?" Pohodlie interiéru sa nepodarilo objektívne overiť.":""):null};
-  }
-}
-
 async function catalogueComparison(input,state,saved=[],preferred=null){
   const f=input.filters; state.filters=f;
   const vw=async()=>{
@@ -2261,7 +2228,7 @@ async function catalogueComparison(input,state,saved=[],preferred=null){
   const quality=c=>[c.lengthMm,c.trunkLiters??c.catalogueBootLiters,c.consumptionWltp,c.maintenance].filter(v=>v&&v!=="Neoverené").length;
   const pool=checked.filter(r=>r.status==="fulfilled").map(r=>r.value)
     .sort((a,b)=>quality(b)-quality(a)||parseNumeric(a.price)-parseNumeric(b.price));
-  console.info("CARMATCH AI: catalogue pool",checked.map(r=>r.status==="fulfilled"?r.value.name:cleanString(r.reason?.message,80)));
+  trace("CARMATCH AI: catalogue pool",checked.map(r=>r.status==="fulfilled"?r.value.name:cleanString(r.reason?.message,80)));
   const entries=pool.map(car=>{
     const sources=[];
     for(const [title,url] of [["Model",car.officialUrl],["Cenník",car.priceSource],["Technické údaje",car.tech],["Servis",car.serviceUrl]]){
@@ -2327,12 +2294,12 @@ async function tayronDocument(candidate,offers,state) {
         text[0].split("*TH12 ").length===2 && /Sériová výbava Tayron R-Line/.test(text.join(" "))) row.trim="R-Line";
     if(/Servisné balíky Volkswagen/.test(text.join(" ")) && /Servisný balík - 5 rokov \/ max. 75 000km/.test(text.join(" ")))
       row.maintenance="V cenníku je servisný balík na 5 rokov alebo 75 000 km. Zahrnutie v cene nie je potvrdené.";
-    console.info("CARMATCH AI: VW PDF verified",row);
+    trace("CARMATCH AI: VW PDF verified",row);
     return {title:"Volkswagen Tayron | Cenník",url,documentRow:row,
       snippet:`Volkswagen Tayron SUV | ${row.code} ${row.engine} ${row.kw} kW | ${row.fuel} ${row.drive||""} | PG4 7 miest | Cena vozidla ${row.total} €`};
   } catch(e) {
     if (e.code==="REQUEST_TIME_BUDGET_EXHAUSTED") throw e;
-    console.warn("CARMATCH AI: VW PDF unavailable",cleanString(e.message,120));
+    trace("CARMATCH AI: VW PDF unavailable",cleanString(e.message,120));
     return null;
   }
 }
@@ -2397,7 +2364,7 @@ async function checkPage(candidate, source, state = null) {
         const denied = state.hostDenials ??= new Map();
         denied.set(host, response.status===403 ? (denied.get(host)||0)+1 : 3);
       }
-      console.info("CARMATCH AI: OEM status",{host,status:response.status,model:candidate.model});
+      trace("CARMATCH AI: OEM status",{host,status:response.status,model:candidate.model});
       await discardOfficialResponse(response);
       return null;
     }
@@ -2485,9 +2452,9 @@ async function checkPage(candidate, source, state = null) {
       liveBodyEvidence:[heading,pageTitle,new URL(url).pathname].some(v=>modelMatchesText(candidate.model,v)&&openBody.test(normalized(v)))
     };
   } catch (error) {
-    if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
+    if (["REQUEST_TIME_BUDGET_EXHAUSTED","AI_UNAVAILABLE"].includes(error?.code)) throw error;
     if (isTimeoutError(error)) failures.set(host, (failures.get(host) || 0) + 1);
-    console.info("CARMATCH AI: official page could not be live-checked", {
+    trace("CARMATCH AI: official page could not be live-checked", {
       car: `${candidate.brand} ${candidate.model}`,
       host: sourceHost(source),
       timedOut: error?.code === "FETCH_TIMEOUT" || error?.name === "TimeoutError",
@@ -2576,7 +2543,7 @@ async function collectModelSources(candidates, firstId, searchState) {
       } catch (error) {
         if(error?.code==="REQUEST_TIME_BUDGET_EXHAUSTED")throw error;
         if(error?.code==="WEB_SEARCH_UNAVAILABLE"){searchState.webError=error;return [];}
-        console.warn("CARMATCH AI: model search failed", {
+        trace("CARMATCH AI: model search failed", {
           car: `${candidate.brand} ${candidate.model}`,
           type: item.type,
           code: error?.code || "SEARCH_ERROR",
@@ -2619,7 +2586,7 @@ async function collectModelSources(candidates, firstId, searchState) {
     const verifiedOffer = hasCurrentSlovakEvidence(candidate, enrichedOfferSources);
 
     if (!verifiedOffer) {
-      console.info("CARMATCH AI: model evidence", {
+      trace("CARMATCH AI: model evidence", {
         car: `${candidate.brand} ${candidate.model}`,
         queries: offerQueries.length,
         potentialQueries: queries.length,
@@ -2681,7 +2648,7 @@ async function collectModelSources(candidates, firstId, searchState) {
     const qualifyingOfferSources = selected.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model));
     const hasOfficialSlovakOffer = hasCurrentSlovakEvidence(candidate, selected);
 
-    console.info("CARMATCH AI: model evidence", {
+    trace("CARMATCH AI: model evidence", {
       car: `${candidate.brand} ${candidate.model}`,
       queries: queries.length,
       potentialQueries: queries.length,
@@ -3695,6 +3662,7 @@ function isGermanBrand(brand) {
 
 function fuelKind(value) {
   const f = normalized(value);
+  if (/\blpg\b/.test(f))return "LPG";
   if (/\b(?:plug in|plugin|phev)\b/.test(f)) return "Plug-in hybrid";
   if (/\b(?:hybrid\w*|hev|mhev)\b/.test(f)) return "Hybrid";
   if (/\b(?:diesel|naft\w*)\b/.test(f)) return "Diesel";
@@ -3705,6 +3673,7 @@ function fuelKind(value) {
 
 function validateFilters(cars, filters) {
   for (let car of cars) {
+    if(!meetsAdditional(car,filters))throw new HttpError("Model nespĺňa požiadavky.",422,"FILTER_NOT_VERIFIED");
     if(/^(pick ?up|pik ?ap)( truck)?$/.test(normalized(car.body)))car={...car,body:"Pickup"};
     if(filters.transmission){
       const type=t=>/\b(?:autom\w*|at|dsg|cvt|dct|e cvt|\d+at)\b/.test(normalized(t))?"auto":
@@ -3871,7 +3840,7 @@ async function searchSerperPhotos(car, state) {
       });
     } catch (error) {
       if ([400, 401, 403, 429].includes(Number(error?.statusCode))) state.disabled.serperImages = true;
-      console.warn("CARMATCH AI: image search failed", { car: car.name, statusCode: error?.statusCode || null, message: cleanString(error?.message, 220) });
+      trace("CARMATCH AI: image search failed", { car: car.name, statusCode: error?.statusCode || null, message: cleanString(error?.message, 220) });
       if (state?.disabled?.serperImages) break;
       continue;
     }
@@ -3954,6 +3923,11 @@ async function findPhotosForCar(car, state) {
   // Photo discovery is optional: never sacrifice otherwise verified cars just
   // because an image provider is slow or has no exact-generation photograph.
   if(Object.hasOwn(gallery,car.brand+" "+car.model))return illustrated(car);
+  const sample=BUNDLED.find(row=>row.image&&nameKey(row)===nameKey(car)&&normalized(row.body)===normalized(car.body));
+  if(!direct.length&&sample&&freshDate(sample.asOf)){
+    const {image,photoSource}=sample;
+    return {...car,image,photoSource,imageCandidates:[{url:image,source:photoSource,illustration:true}]};
+  }
   if (!manufacturer.length && remainingRequestMs(state) <= REQUEST_SAFETY_BUFFER_MS + 1500) {
     return {
       ...car,
@@ -3963,16 +3937,16 @@ async function findPhotosForCar(car, state) {
   let photos = [...direct,...illustrations];
   if (!photos.length && SERPER_API_KEY && !state?.disabled?.serperImages && !state?.disabled?.serper) {
     try { photos = await searchSerperPhotos(car, state); }
-    catch (error) { console.warn("CARMATCH AI: Serper photo search failed", { car: car.name, message: cleanString(error?.message, 220) }); }
+    catch (error) { trace("CARMATCH AI: Serper photo search failed", { car: car.name, message: cleanString(error?.message, 220) }); }
   }
   if (!photos.length && !illustrations.length && remainingRequestMs(state)>REQUEST_SAFETY_BUFFER_MS+1500) {
     try { photos = await searchCommonsPhotos(car, state); }
-    catch (error) { console.warn("CARMATCH AI: Wikimedia photo search failed", { car: car.name, message: cleanString(error?.message, 220) }); }
+    catch (error) { trace("CARMATCH AI: Wikimedia photo search failed", { car: car.name, message: cleanString(error?.message, 220) }); }
   }
 
 
   if (!photos.length) {
-    console.warn("CARMATCH AI: no verified model photo found", { car: car.name, generation: car.generation, modelYear: car.modelYear });
+    trace("CARMATCH AI: no verified model photo found", { car: car.name, generation: car.generation, modelYear: car.modelYear });
     return {
       ...car,
       image: "", imageUrl: "", photoSource: "", imageCandidates: [], images: [], photoStatus: "unavailable"
@@ -4101,7 +4075,7 @@ async function budgetEntries(input,state) {
   for(const [i,result] of results.entries()){
     if(result.status!=="fulfilled"){
       if(result.reason?.code==="REQUEST_TIME_BUDGET_EXHAUSTED")throw result.reason;
-      console.info("CARMATCH AI: catalogue skipped",{model:compactOffers[i]?.[1]||"Fabia",reason:cleanString(result.reason?.message,90)});
+      trace("CARMATCH AI: catalogue skipped",{model:compactOffers[i]?.[1]||"Fabia",reason:cleanString(result.reason?.message,90)});
       continue;
     }
     const row=result.value;
@@ -4115,7 +4089,7 @@ async function budgetEntries(input,state) {
       liveSaleEvidence:url===row.officialUrl}));
     entries.push({candidate:{brand,model},car,sources});
   }
-  console.info("CARMATCH AI: budget catalogues",{verified:entries.map(e=>e.car.name)});
+  trace("CARMATCH AI: budget catalogues",{verified:entries.map(e=>e.car.name)});
   if(entries.length<3 && state.interruption)throw state.interruption;
   return entries.sort((a,b)=>parseNumeric(a.car.price)-parseNumeric(b.car.price)).slice(0,3);
 }
@@ -4125,7 +4099,7 @@ async function budgetVariant(candidate,rows,input,state) {
   const sources=rows.filter(s=>s.liveVerified && !s.liveUnavailable &&
     isSlovakManufacturerSource(candidate.brand,s) && vehicleMatchesSource(candidate,s) &&
     isCurrentTechnicalFactSource(candidate.brand,s,candidate.model) &&
-    extractOfficialPriceAmounts(s.snippet).some(p=>p<=input.filters.budget)).slice(0,3);
+    extractOfficialPriceAmounts(s.snippet).some(p=>p<=(input.filters.budget||Infinity))).slice(0,3);
   if(!sources.length)return null;
   const evidence=sources.map(s=>s.id+" "+promptEvidenceSnippet(s.snippet,650)).join("\n");
   const fields=["id","quote","engine","price","power","trim","seats","body","fuel","drivetrain","transmission","consumptionWltp","lengthMm","trunkLiters"];
@@ -4302,7 +4276,7 @@ async function openEntries(input,state,prepared){
         const reference=catalogueReference(ids[i],r.reason,f);
         if(reference&& (ids[i]!=="mini"||!state.miniListUrl||state.miniListUrl===reference.priceSource))references.push(reference);
       }
-      console.info("CARMATCH AI: convertible source skipped",{key:ids[i],reason:cleanString(r.reason?.message,70)});
+      trace("CARMATCH AI: convertible source skipped",{key:ids[i],reason:cleanString(r.reason?.message,70)});
       continue;
     }
     let e=r.value;
@@ -4328,9 +4302,51 @@ async function openEntries(input,state,prepared){
     state.references=references.slice(0,2);
   }else state.references=[];
   state.openCount=result.length;
-  console.info("CARMATCH AI: verified convertible offers",{verified:result.length});
+  trace("CARMATCH AI: verified convertible offers",{verified:result.length});
   return result.slice(0,3);
 }
+
+// If a concrete model was supplied, check that model directly. Suggestions are
+// unnecessary and can introduce a different model into a single-model lookup.
+function namedTargets(input){
+ const f=input.filters;
+ if(!f.modelNames&&!f.model)return [];
+ const wanted=new Map();
+ for(const c of BUNDLED){
+   if(!preferredBrand(c.brand,f)||f.brands&&!f.brands.includes(canonBrand(c.brand)))continue;
+   if(f.avoid&&brandIsAvoided(c.brand,f.avoid))continue;
+   if(f.modelNames?.includes(nameKey(c))||f.model&&wordIn(modelPart(c.model),f.model))
+     wanted.set(nameKey(c),{brand:c.brand,model:c.model});
+ }
+ if(!wanted.size&&f.brand&&f.model&&!brandIsAvoided(f.brand,f.avoid)&&Object.hasOwn(OFFICIAL_ROOTS,f.brand)){
+   const brand=BUNDLED.find(c=>canonBrand(c.brand)===f.brand)?.brand||f.brand;
+   const model=input.explicitModel||f.model;
+   if(/^[\p{L}\d +.-]{1,70}$/u.test(model))wanted.set(f.brand+" "+f.model,{brand,model});
+ }
+ return [...wanted.values()].slice(0,4);
+}
+async function verifiedSubset(entries,input,state){
+ const cars=[],sources=[];
+ for(const entry of entries){
+   if(cars.length===3)break;
+   let car=entry.car;
+   if(!car&&remainingRequestMs(state)>REQUEST_SAFETY_BUFFER_MS+1800){
+     try{car=await budgetVariant(entry.candidate,entry.sources,input,state)}
+     catch(e){if(!["FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","CURRENT_EU_MODELS_NOT_VERIFIED"].includes(e.code))throw e}
+   }
+   if(!car?.currentModelVerified||!car.priceSource||!car.officialUrl||!parseNumeric(car.price)||!parsePowerKw(car.power)||
+      !car.engine||normalized(car.engine)==="neoverene"||!entry.sources.some(s=>s.url===car.priceSource))continue;
+   try{validateFilters([car],input.filters)}catch(e){if(e.code==="FILTER_NOT_VERIFIED")continue;throw e}
+   const assigned=assignSourceIds(entry.sources,sources.length+1,MAX_SOURCES_PER_CAR);
+   if(!assigned.length||cars.some(c=>nameKey(c)===nameKey(car)))continue;
+   sources.push(...assigned);
+   cars.push({...car,sourceIds:assigned.map(s=>s.id)});
+ }
+ if(!cars.length)return null;
+ const photos=await mapWithConcurrency(cars,3,car=>findPhotosForCar(car,state));
+ return {outcome:"verified",exactCount:cars.length,cars:photos,sources};
+}
+
 
 async function buildCars(input, state, prepared=[]) {
   if(openRequest(input) && !state.replaced)prepared=await openEntries(input,state,prepared);
@@ -4352,7 +4368,8 @@ async function buildCars(input, state, prepared=[]) {
   let researchedCandidateCount = state.replaced ? state.researched||0 : 0;
   let attemptsUsed = 0;
   let consecutiveEmptyCandidateBatches = 0;
-  const prioritySeeds = priorityCandidateSeeds(input).filter(c=>preferredBrand(c.brand,input.filters));
+  const targets=namedTargets(input);
+  const prioritySeeds=targets.length?targets:priorityCandidateSeeds(input).filter(c=>preferredBrand(c.brand,input.filters));
   for (const candidate of prioritySeeds) {
     const key = normalized(`${candidate.brand} ${candidate.model}`);
     if (candidateKeys.has(key)) continue;
@@ -4360,8 +4377,8 @@ async function buildCars(input, state, prepared=[]) {
     candidateQueue.push(candidate);
   }
   if (prioritySeeds.length) {
-    console.info("CARMATCH AI: priority candidate pool", {
-      reason: "seven_or_more_seat_suv",
+    trace("CARMATCH AI: priority candidate pool", {
+      reason: targets.length?"explicit":"seat_capacity",
       requestedSeats: input.filters.seats,
       candidates: prioritySeeds.map(item => `${item.brand} ${item.model}`),
       note: "Search leads only; all candidates require full live verification."
@@ -4376,7 +4393,7 @@ async function buildCars(input, state, prepared=[]) {
       rejectedKeys.add(key);
       rejected.push(label);
     }
-    console.info("CARMATCH AI: candidate rejected", { car: label, reason });
+    trace("CARMATCH AI: candidate rejected", { car: label, reason });
   };
 
   for (let attempt = 0; attempt < MAX_CANDIDATE_ATTEMPTS; attempt++) {
@@ -4388,6 +4405,7 @@ async function buildCars(input, state, prepared=[]) {
     // Existing candidates need no further proposal call.
     if(webDown(state)&&!useDirectory(state)&&state.webError&&!candidateQueue.some(c=>normalized(c.model)==="tayron"))throw state.webError;
     if (!candidateQueue.length) {
+      if(targets.length)break;
       if(!generalSources){
         try{generalSources=assignSourceIds(await searchSources(buildGeneralQuery(input),state,{deep:true}),1,5);}
         catch(error){
@@ -4396,18 +4414,16 @@ async function buildCars(input, state, prepared=[]) {
           generalSources=[];
         }
       }
-      if (state.partialPickup && state.webError && offlineSearch(state)) throw state.webError;
+      if (state.hasLocal && state.webError && offlineSearch(state)) throw state.webError;
       const lockedCandidates = [...verifiedByKey.values()].map(item => item.candidate);
       const queuedCandidates = [...candidateQueue];
       const directory=useDirectory(state);
-      if(directory && ["Kabriolet","Pickup"].includes(input.filters.body)){
-        // Still check the first two batches of new candidates against official sources.
-        if((state.openBatches||0)>=2)break;
-        state.openBatches=(state.openBatches||0)+1;
-      }
+      if(directory)state.deadlineAt=Math.min(state.deadlineAt,Date.now()+REQUEST_SAFETY_BUFFER_MS+14000);
+      if((state.proposals||0)>=(directory?1:2))break;
+      state.proposals=(state.proposals||0)+1;
       if(directory && !(GROQ_API_KEY||OPENROUTER_API_KEY))throw state.webError||new HttpError("Vyhľadávanie nedostupné",503,"WEB_SEARCH_UNAVAILABLE");
       const proposedResult = await generateAI(
-        candidatePrompt(input, generalSources, rejected, lockedCandidates, queuedCandidates, CANDIDATE_BATCH_SIZE)+
+        candidatePrompt(input, generalSources, rejected, lockedCandidates, queuedCandidates, directory?4:CANDIDATE_BATCH_SIZE)+
           (directory?"\nNavrhni iba značky s dostupným adresárom: "+[...skIndex.keys()].join(", ")+". Uveď bežný názov modelu používaný výrobcom. Nepíš adresy ani parametre.":""),
         {
           maxOutputTokens: 480,
@@ -4419,7 +4435,7 @@ async function buildCars(input, state, prepared=[]) {
 
       const generatedCars = Array.isArray(proposedResult?.cars) ? proposedResult.cars : [];
       const invalidNames = [];
-      const batch = generatedCars.slice(0, CANDIDATE_BATCH_SIZE);
+      const batch = generatedCars.slice(0,directory?4:CANDIDATE_BATCH_SIZE);
       for (let index = 0; index < batch.length; index++) {
         const item = batch[index];
         const brand = canonicalizeBrand(item?.brand);
@@ -4466,7 +4482,7 @@ async function buildCars(input, state, prepared=[]) {
         candidateQueue.push(candidate);
       }
 
-      console.info("CARMATCH AI: candidate batch generated", {
+      trace("CARMATCH AI: candidate batch generated", {
         attempt: attempt + 1,
         requested: CANDIDATE_BATCH_SIZE,
         returned: generatedCars.length,
@@ -4491,7 +4507,7 @@ async function buildCars(input, state, prepared=[]) {
     );
     const toResearch = candidateQueue.splice(0, Math.max(0, batchLimit));
 
-    console.info("CARMATCH AI: candidate replacement plan", {
+    trace("CARMATCH AI: candidate replacement plan", {
       attempt: attempt + 1,
       verifiedBefore: verifiedByKey.size,
       slotsNeeded: needed,
@@ -4543,7 +4559,7 @@ async function buildCars(input, state, prepared=[]) {
               ? "official_price_above_budget"
               : "published_power_below_minimum";
             addRejected(candidate, rejectionReason);
-            console.info("CARMATCH AI: candidate failed price/power prefilter", {
+            trace("CARMATCH AI: candidate failed price/power prefilter", {
               car: `${candidate.brand} ${candidate.model}`,
               filters: { budget: input.filters.budget || null, minimumPowerKw: input.filters.power || null },
               evidence: feasibility
@@ -4559,7 +4575,7 @@ async function buildCars(input, state, prepared=[]) {
           }
           if (missingMandatoryEvidence.length) {
             addRejected(candidate, missingMandatoryEvidence.join("+") );
-            console.info("CARMATCH AI: candidate rejected before final generation; required evidence missing", {
+            trace("CARMATCH AI: candidate rejected before final generation; required evidence missing", {
               car: `${candidate.brand} ${candidate.model}`,
               requiredBudgetEUR: input.filters.budget || null,
               requiredMinimumPowerKw: input.filters.power || null,
@@ -4574,7 +4590,7 @@ async function buildCars(input, state, prepared=[]) {
           }
           if (input.filters.seats && !candidateSeats.some(count => count >= input.filters.seats)) {
             addRejected(candidate, "requested_seat_capacity_not_verified");
-            console.info("CARMATCH AI: candidate failed seating filter", {
+            trace("CARMATCH AI: candidate failed seating filter", {
               car: `${candidate.brand} ${candidate.model}`,
               requestedMinimum: input.filters.seats,
               verifiedSeatOptions: candidateSeats,
@@ -4607,7 +4623,7 @@ async function buildCars(input, state, prepared=[]) {
             }
             const kept=car?rows.filter(s=>s.url===car.priceSource||s.url===car.officialUrl||s.url===car.configurator):rows;
             verifiedByKey.set(key, { candidate, sources: kept, car });
-            console.info("CARMATCH AI: candidate retained as verified", {
+            trace("CARMATCH AI: candidate retained as verified", {
               car: `${candidate.brand} ${candidate.model}`,
               verifiedCount: verifiedByKey.size,
               currentOfferSources: rows.filter(source => isCurrentModelEvidence(candidate.brand, source, candidate.model)).length,
@@ -4624,7 +4640,7 @@ async function buildCars(input, state, prepared=[]) {
         if (verifiedByKey.size >= 3) break;
       }
     } else {
-      console.warn("CARMATCH AI: no fresh candidate available in this attempt", {
+      trace("CARMATCH AI: no fresh candidate available in this attempt", {
         attempt: attempt + 1,
         verifiedCount: verifiedByKey.size,
         rejectedCount: rejected.length,
@@ -4632,7 +4648,7 @@ async function buildCars(input, state, prepared=[]) {
       });
     }
 
-    console.info("CARMATCH AI: candidate pool status", {
+    trace("CARMATCH AI: candidate pool status", {
       attempt: attempt + 1,
       verifiedCount: verifiedByKey.size,
       verifiedCars: [...verifiedByKey.values()].map(item => `${item.candidate.brand} ${item.candidate.model}`),
@@ -4648,6 +4664,10 @@ async function buildCars(input, state, prepared=[]) {
 
   const verifiedEntries = [...verifiedByKey.values()].slice(0, 3);
   if (verifiedEntries.length !== 3) {
+    if(verifiedEntries.length){
+      const partial=await verifiedSubset(verifiedEntries,input,state);
+      if(partial)return partial;
+    }
     if(useDirectory(state)&&state.webError)throw state.webError;
     const confirmed=state.confirmed||[];
     const filterSpecificMessage = input.filters.seats
@@ -4692,7 +4712,7 @@ async function buildCars(input, state, prepared=[]) {
     nextSourceId += assigned.length;
   }
 
-  console.info("CARMATCH AI: final verified candidate set", {
+  trace("CARMATCH AI: final verified candidate set", {
     cars: candidates.map(item => `${item.brand} ${item.model}`),
     count: candidates.length,
     uniqueSourceIds: new Set(assignedModelSources.flat().map(source => source.id)).size
@@ -4702,7 +4722,7 @@ async function buildCars(input, state, prepared=[]) {
   const fromList=i=>({...verifiedEntries[i].car,sourceIds:assignedModelSources[i].map(s=>s.id)});
   const complete=verifiedEntries.every(e=>e.car);
   const finalPrompt = complete?"":detailedPrompt(input, candidates, assignedModelSources);
-  console.info("CARMATCH AI: final prompt prepared", {
+  trace("CARMATCH AI: final prompt prepared", {
     promptChars: finalPrompt.length,
     sourcesPerCar: assignedModelSources.map(rows => Math.min(rows.length, MAX_FINAL_AI_SOURCES_PER_CAR)),
     maxOutputTokens: 1600
@@ -4746,7 +4766,7 @@ async function buildCars(input, state, prepared=[]) {
       break;
     } catch (error) {
       finalValidationError = error;
-      console.warn("CARMATCH AI: final result failed validation", {
+      trace("CARMATCH AI: final result failed validation", {
         attempt: finalAttempt + 1,
         code: error?.code || "FINAL_VALIDATION_FAILED",
         message: cleanString(error?.message, 420),
@@ -4771,7 +4791,7 @@ async function buildCars(input, state, prepared=[]) {
     });
   }
 
-  console.info("CARMATCH AI: technical verification", cars.map(car => ({
+  trace("CARMATCH AI: technical verification", cars.map(car => ({
     car: car.name,
     sourceCount: car.sourceIds.length,
     technicalEvidenceSources: car.technicalEvidenceSourceCount,
@@ -4817,7 +4837,7 @@ async function buildCars(input, state, prepared=[]) {
     throw new HttpError("Nepodarilo sa overiť všetky konfigurácie.",422,"FILTER_NOT_VERIFIED");
   }
   const finalCars = await mapWithConcurrency(cars, 3, car => findPhotosForCar(car, state));
-  console.info("CARMATCH AI: photo verification", finalCars.map(car => ({
+  trace("CARMATCH AI: photo verification", finalCars.map(car => ({
     car: car.name,
     photoStatus: car.photoStatus,
     hasImage: Boolean(car.image)
@@ -5092,70 +5112,543 @@ const pickups=[
   equipmentUrl:"https://www.toyota.co.uk/content/dam/toyota/nmsc/united-kingdom/brochure-archive/hilux/hilux-jan-25.pdf"}
 ].map(c=>({...c,seats:5,body:"Pickup",drivetrain:"4x4"}));
 
-function pickupRequest(input){
- const f=input.filters;
- if(f.body!=="Pickup"||f.style)return false;
- const q=normalized(input.naturalLanguage).replace(/\b(?:pick ?up|pik ?ap)(?:y|ov|om|u|och|mi)?\b/g,"pickup")
-  .replace(/(\d)(kw|koni|hp|ps|eur|k)\b/g,"$1 $2");
- if(/[<>≤≥]/.test(input.naturalLanguage)||/\b(?:pod|od|nad|do|max|najviac)\s+\d+\s+(kw|hp|koni|ps)\b/.test(q)&&!f.power)return false;
- if(/\b(?:do|max|najviac)\s+\d+\s+(kw|hp|koni|ps)\b/.test(q))return false;
- if(/\b(?:kw|hp|koni|ps)\b/.test(q)&&!f.power||/\b(?:miest\w*|osob\w*)\b/.test(q)&&!f.seats||
-    /\b(?:eur|k|tisic)\b/.test(q)&&!f.budget||/\b(?:4x4|awd|4wd)\b/.test(q)&&!f.drive||
-    /\b(?:diesel|nafta|benzin|hybrid)\b/.test(q)&&!f.fuel||/\b(?:automat|manual)\b/.test(q)&&!f.transmission)return false;
- if(/\b(?:19|20)\d\d\b/.test(q)&&!f.year||/\b(?:nad|od)\s+\d+(?: \d{3})? (eur|tisic|k)\b/.test(q))return false;
- return !q||q.split(" ").every(w=>/^(?:\d+|pickup|auto|auta|hladam|najdi|mi|chcem|pre|rodinu|rodinny|rodinne|rodinnym|novy|nove|s|so|a|v|na|do|za|nad|aspon|minimalne|maximalne|max|najviac|rozpocet|cena|cenou|cene|vykon|vykonom|vysokym|vysoky|silny|vykonny|vykonne|dobrym|dobry|pohodlim|pohodlie|pohodlnym|pohodlny|komfortom|komfortny|interieri|interier|interierom|k|eur|tisic|kw|hp|koni|ps|miest|miestny|miestne|osob|4x4|awd|4wd|automat|manual|diesel|nafta|benzin|hybrid)$/.test(w));
-}
 function illustrated(car) {
  const name=car.brand+" "+car.model;
  const i=Object.keys(gallery).indexOf(name);
- if(i<0)return car;
+ if(i<0||car.imageCandidates?.length)return car;
  const [source,remote]=gallery[name];
  const photos=["/photos/"+i+".webp",remote].map(url=>({source,url,illustration:true}));
  return {...car,name,image:photos[0].url,imageUrl:photos[0].url,photoSource:source,photoStatus:"model_illustration",imageCandidates:photos};
 }
-function catalogue(input,similar){
- const f=input.filters;
- // Do not guess missing constraints in unrestricted natural-language requests.
- if(Date.now()-Date.UTC(2026,11,27)>90*86400000||f.style || !Object.keys(f).length)return null;
- const text=normalized(input.naturalLanguage).replace(/(\d)(kw|koni|eur|k|l|mm|m)\b/g,"$1 $2");
- const pickup=f.body==="Pickup";
- if(pickup&&!pickupRequest(input))return null;
- if(!pickup&&!openRequest(input)&&!simpleCatalogueRequest(input)&&!plainBudget(input)&&text&&
-   !text.split(" ").every(w=>/^(?:\d+|hladam|chcem|najdi|mi|auto|auta|nove|novy|sportovy|rodinne|sedemmiestne|suv|hatchback|kabriolet|kabrio|cabrio|do|za|max|maximalne|najviac|aspon|nad|minimalne|od|s|a|pre|vykon|vykonom|kw|koni|eur|k|tisic|miestne|miestny|miest|osob|sedadiel|4x4|awd|fwd|rwd|automat|manual|benzin|diesel|hybrid|kufor|l|dlzka|m|mm|spotreba)$/.test(w)))return null;
- if((/\b(kw|koni|hp|ps)\b/.test(text)&&!f.power)||(/\b(k|eur|tisic)\b/.test(text)&&!f.budget)||
-    (/\b(miest\w*|osob|sedadiel)\b/.test(text)&&!f.seats)||(/\bkufor\b/.test(text)&&!f.trunk)||
-    (/\bdlzka\b/.test(text)&&!f.length)||(/\bspotreba\b/.test(text)&&!f.maxConsumption)||
-    /[<>≤≥]/.test(input.naturalLanguage)||/\b20\d\d\b/.test(text)&&!f.year)return null;
- if(/\b(?:suv|kabriolet|kabrio|hatchback)\b/.test(text)&&!f.body||
-    /\b(?:benzin|diesel|hybrid)\b/.test(text)&&!f.fuel||
-    /\b(?:4x4|awd|rwd|fwd)\b/.test(text)&&!f.drive||
-    /\b(?:automat|manual)\b/.test(text)&&!f.transmission)return null;
- const {budget,power,...fixed}=f;
- const choices=[];
- for(const row of pickup?pickups:localRows){
-  const car=illustrated(row);
-  try{validateFilters([car],fixed)}catch(e){if(e.code==="FILTER_NOT_VERIFIED")continue;throw e}
-  const amount=parseNumeric(car.price),kw=parsePowerKw(car.power);
-  const over=budget&&amount>budget,under=power&&kw<power;
-  if((over||under)&&(!similar||over&&under||over&&amount>budget*1.35||under&&kw<power*.75))continue;
-  const difference=over?{field:"budget",value:amount-budget}:under?{field:"power",value:kw}:null;
-  choices.push({...car,difference,marketStatus:"catalogue",currentModelVerified:false,
-   order:over?amount/budget:under?1+(power-kw)/power:0});
- }
- choices.sort((a,b)=>a.order-b.order||(pickup?parsePowerKw(b.power)-parsePowerKw(a.power):0)||parseNumeric(a.price)-parseNumeric(b.price));
- const cars=choices.filter((c,i)=>choices.findIndex(d=>d.name===c.name)===i).slice(0,3);
- if(!cars.length||cars[0].difference)return null;
- const sources=[];
- for(const c of cars){
-  c.sourceIds=[];
-  for(const [title,url] of [["Model",c.officialUrl],["Cena",c.priceSource],["Technické údaje",c.tech],["Ďalšie podklady",c.equipmentUrl]]){
-   if(!url)continue;
-   const id="S"+(sources.length+1);
-   c.sourceIds.push(id); sources.push({id,title,url});
+const vehicleGroups = [
+[{"brand":"BMW","model":"Rad 1","body":"Hatchback","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/F70_BMW_cennik_1.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/F70_BMW_cennik_1.pdf.coredownload.pdf","image":"/photos/15.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/F70_BMW_cennik_1.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"116 · 1 499 cm³","price":"30620 €","power":"90 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":122,"co2":135,"cylinders":3,"consumptionWltp":"5,9 l/100 km"},{"engine":"120 · 1 499 cm³","price":"36020 €","power":"125 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":170,"co2":121,"cylinders":3,"consumptionWltp":"5,3 l/100 km"},{"engine":"123 xDrive · 1 998 cm³","price":"41720 €","power":"160 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":218,"co2":134,"cylinders":4,"consumptionWltp":"5,9 l/100 km"},{"engine":"M135 xDrive · 1 998 cm³","price":"54470 €","power":"221 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":300,"co2":173,"cylinders":4,"consumptionWltp":"7,6 l/100 km"},{"engine":"118d · 1 995 cm³","price":"37070 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":150,"co2":122,"cylinders":4,"consumptionWltp":"4,6 l/100 km"},{"engine":"120d · 1 995 cm³","price":"39620 €","power":"120 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":163,"co2":112,"cylinders":4,"consumptionWltp":"4,3 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 2 Coupé","body":"Kupé","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G42_BMW_cennik_21.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G42_BMW_cennik_21.pdf.coredownload.pdf","image":"/photos/16.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G42_BMW_cennik_21.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"218i · 1 998 cm³","price":"45820 €","power":"115 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":156,"co2":148,"cylinders":4,"consumptionWltp":"6,6 l/100 km"},{"engine":"220i · 1 998 cm³","price":"49920 €","power":"135 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":184,"co2":146,"cylinders":4,"consumptionWltp":"6,4 l/100 km"},{"engine":"230i · 1 998 cm³","price":"53570 €","power":"180 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":245,"co2":151,"cylinders":4,"consumptionWltp":"6,6 l/100 km"},{"engine":"M240i xDrive · 2 998 cm³","price":"62070 €","power":"288 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":392,"co2":167,"cylinders":6,"consumptionWltp":"7,3 l/100 km"},{"engine":"220d · 1 995 cm³","price":"52770 €","power":"140 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":190,"co2":130,"cylinders":4,"consumptionWltp":"5,0 l/100 km"}]],
+[{"brand":"BMW","model":"M2","body":"Kupé","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G42_BMW_cennik_21.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/47.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-m/bmw-2-series-m-models/bmw-m2-coupe.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"M2 · 2 993 cm³","price":"77420 €","power":"353 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":480,"co2":225,"cylinders":6,"consumptionWltp":"9,9 l/100 km"},{"engine":"M2 xDrive · 2 993 cm³","price":"80520 €","power":"353 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":480,"co2":232,"cylinders":6,"consumptionWltp":"10,2 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 2 Gran Coupé","body":"Kupé","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/F74_BMW_cennik_2_Gran_Coupe.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/F74_BMW_cennik_2_Gran_Coupe.pdf.coredownload.pdf","image":"/photos/22.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/F74_BMW_cennik_2_Gran_Coupe.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"216 · 1 499 cm³","price":"33970 €","power":"90 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":122,"co2":133,"cylinders":3,"consumptionWltp":"5,9 l/100 km"},{"engine":"220 · 1 499 cm³","price":"39370 €","power":"125 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":170,"co2":119,"cylinders":3,"consumptionWltp":"5,2 l/100 km"},{"engine":"223 xDrive · 1 998 cm³","price":"45070 €","power":"160 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":218,"co2":132,"cylinders":4,"consumptionWltp":"5,8 l/100 km"},{"engine":"M235 xDrive · 1 998 cm³","price":"57820 €","power":"221 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":300,"co2":170,"cylinders":4,"consumptionWltp":"7,5 l/100 km"},{"engine":"218d · 1 995 cm³","price":"40370 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":150,"co2":120,"cylinders":4,"consumptionWltp":"4,6 l/100 km"},{"engine":"220d xDrive · 1 995 cm³","price":"42970 €","power":"120 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":163,"co2":110,"cylinders":4,"consumptionWltp":"4,2 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 2 Active Tourer","body":"MPV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U06_BMW_cennik_2_Active_Tourer.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U06_BMW_cennik_2_Active_Tourer.pdf.coredownload.pdf","image":"/photos/29.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U06_BMW_cennik_2_Active_Tourer.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"216i · 1 499 cm³","price":"35120 €","power":"90 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":122,"co2":140,"cylinders":3,"consumptionWltp":"6,2 l/100 km"},{"engine":"218i · 1 499 cm³","price":"36770 €","power":"100 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":136,"co2":140,"cylinders":3,"consumptionWltp":"6,2 l/100 km"},{"engine":"220i · 1 499 cm³","price":"38870 €","power":"125 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":170,"co2":128,"cylinders":3,"consumptionWltp":"5,7 l/100 km"},{"engine":"223i xDrive · 1 998 cm³","price":"44670 €","power":"160 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":218,"co2":139,"cylinders":4,"consumptionWltp":"6,1 l/100 km"},{"engine":"218d · 1 995 cm³","price":"40670 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":150,"co2":126,"cylinders":4,"consumptionWltp":"4,8 l/100 km"},{"engine":"220d · 1 995 cm³","price":"41720 €","power":"120 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":163,"co2":117,"cylinders":4,"consumptionWltp":"4,5 l/100 km"},{"engine":"223d xDrive · 1 995 cm³","price":"46770 €","power":"155 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":211,"co2":123,"cylinders":4,"consumptionWltp":"4,7 l/100 km"},{"engine":"225e xDrive · 1 499 cm³","price":"46220 €","power":"180 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":245,"co2":60,"cylinders":3,"consumptionWltp":"2,6 l/100 km"},{"engine":"230e xDrive · 1 499 cm³","price":"49370 €","power":"240 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":326,"co2":60,"cylinders":3,"consumptionWltp":"2,7 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 3","body":"Sedan","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G20_BMW_cennik_3_Sedan.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G20_BMW_cennik_3_Sedan.pdf.coredownload.pdf","image":"/photos/30.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G20_BMW_cennik_3_Sedan.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"318i · 1 998 cm³","price":"47270 €","power":"115 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":156,"co2":146,"cylinders":4,"consumptionWltp":"6,5 l/100 km"},{"engine":"320i · 1 998 cm³","price":"51770 €","power":"135 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":184,"co2":148,"cylinders":4,"consumptionWltp":"6,6 l/100 km"},{"engine":"320i xDrive · 1 998 cm³","price":"53970 €","power":"135 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":184,"co2":154,"cylinders":4,"consumptionWltp":"6,9 l/100 km"},{"engine":"330i xDrive · 1 998 cm³","price":"58570 €","power":"180 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":245,"co2":159,"cylinders":4,"consumptionWltp":"7 l/100 km"},{"engine":"M340i xDrive · 2 998 cm³","price":"75820 €","power":"288 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":392,"co2":159,"cylinders":6,"consumptionWltp":"7 l/100 km"},{"engine":"318d · 1 995 cm³","price":"50770 €","power":"110 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":150,"co2":130,"cylinders":4,"consumptionWltp":"4,9 l/100 km"},{"engine":"320d · 1 995 cm³","price":"54470 €","power":"140 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":190,"co2":130,"cylinders":4,"consumptionWltp":"5 l/100 km"},{"engine":"320d xDrive · 1 995 cm³","price":"57020 €","power":"140 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":190,"co2":138,"cylinders":4,"consumptionWltp":"5,3 l/100 km"},{"engine":"330d xDrive · 2 993 cm³","price":"63770 €","power":"210 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":286,"co2":147,"cylinders":6,"consumptionWltp":"5,6 l/100 km"},{"engine":"M340d xDrive · 2 993 cm³","price":"75420 €","power":"250 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":340,"co2":157,"cylinders":6,"consumptionWltp":"6 l/100 km"},{"engine":"330e · 1 998 cm³","price":"60420 €","power":"215 kW","fuel":"Plug-in hybrid","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":292,"co2":55,"cylinders":4,"consumptionWltp":"2,4 l/100 km"},{"engine":"330e xDrive · 1 998 cm³","price":"62970 €","power":"215 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":292,"co2":61,"cylinders":4,"consumptionWltp":"2,7 l/100 km"}]],
+[{"brand":"BMW","model":"M3","body":"Sedan","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G20_BMW_cennik_3_Sedan.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/45.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-m/bmw-3-series-m-models/bmw-m3-sedan.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"M3 · 2 993 cm³","price":"94620 €","power":"353 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Manuálna","seats":5,"ps":480,"co2":233,"cylinders":6,"consumptionWltp":"10,3 l/100 km"},{"engine":"M3 Competition · 2 993 cm³","price":"101020 €","power":"375 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":510,"co2":224,"cylinders":6,"consumptionWltp":"9,9 l/100 km"},{"engine":"M3 Competition xDrive · 2 993 cm³","price":"106070 €","power":"390 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":530,"co2":233,"cylinders":6,"consumptionWltp":"10,3 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 3 Touring","body":"Kombi","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G21_BMW_cennik_3_Touring.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G21_BMW_cennik_3_Touring.pdf.coredownload.pdf","image":"/photos/31.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G21_BMW_cennik_3_Touring.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"318i · 1 998 cm³","price":"48620 €","power":"115 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":156,"co2":153,"cylinders":4,"consumptionWltp":"6,8 l/100 km"},{"engine":"320i · 1 998 cm³","price":"53120 €","power":"135 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":184,"co2":155,"cylinders":4,"consumptionWltp":"6,9 l/100 km"},{"engine":"330i xDrive · 1 998 cm³","price":"59870 €","power":"180 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":245,"co2":165,"cylinders":4,"consumptionWltp":"7,3 l/100 km"},{"engine":"M340i xDrive · 2 998 cm³","price":"77170 €","power":"288 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":392,"co2":165,"cylinders":6,"consumptionWltp":"7,3 l/100 km"},{"engine":"318d · 1 995 cm³","price":"52120 €","power":"110 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":150,"co2":136,"cylinders":4,"consumptionWltp":"5,2 l/100 km"},{"engine":"320d · 1 995 cm³","price":"55770 €","power":"140 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":190,"co2":135,"cylinders":4,"consumptionWltp":"5,2 l/100 km"},{"engine":"320d xDrive · 1 995 cm³","price":"58370 €","power":"140 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":190,"co2":142,"cylinders":4,"consumptionWltp":"5,4 l/100 km"},{"engine":"330d xDrive · 2 993 cm³","price":"65120 €","power":"210 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":286,"co2":154,"cylinders":6,"consumptionWltp":"5,9 l/100 km"},{"engine":"M340d xDrive · 2 993 cm³","price":"76770 €","power":"250 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":340,"co2":161,"cylinders":6,"consumptionWltp":"6,1 l/100 km"},{"engine":"330e · 1 998 cm³","price":"61720 €","power":"215 kW","fuel":"Plug-in hybrid","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":292,"co2":59,"cylinders":4,"consumptionWltp":"2,6 l/100 km"},{"engine":"330e xDrive · 1 998 cm³","price":"64320 €","power":"215 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":292,"co2":68,"cylinders":4,"consumptionWltp":"3 l/100 km"}]],
+[{"brand":"BMW","model":"M3 Touring","body":"Kombi","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G21_BMW_cennik_3_Touring.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/46.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-m/bmw-3-series-m-models/bmw-m3-touring.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"M3 Competition xDrive · 2 993 cm³","price":"107120 €","power":"390 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":530,"co2":241,"cylinders":6,"consumptionWltp":"10,6 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 4 Coupé","body":"Kupé","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G22_BMW_cennik_4.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G22_BMW_cennik_4.pdf.coredownload.pdf","image":"/photos/32.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G22_BMW_cennik_4.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"420i · 1 998 cm³","price":"55670 €","power":"135 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":184,"co2":143,"cylinders":4,"consumptionWltp":"6,3 l/100 km"},{"engine":"430i xDrive · 1 998 cm³","price":"63520 €","power":"180 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":245,"co2":157,"cylinders":4,"consumptionWltp":"6,9 l/100 km"},{"engine":"M440i xDrive · 2 998 cm³","price":"77820 €","power":"288 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":392,"co2":162,"cylinders":6,"consumptionWltp":"7,1 l/100 km"},{"engine":"420d · 1 995 cm³","price":"58420 €","power":"140 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":190,"co2":126,"cylinders":4,"consumptionWltp":"4,8 l/100 km"},{"engine":"420d xDrive · 1 995 cm³","price":"61070 €","power":"140 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":190,"co2":135,"cylinders":4,"consumptionWltp":"5,2 l/100 km"},{"engine":"430d xDrive · 2 993 cm³","price":"68070 €","power":"210 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":286,"co2":145,"cylinders":6,"consumptionWltp":"5,5 l/100 km"},{"engine":"M440d xDrive · 2 993 cm³","price":"78870 €","power":"250 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":340,"co2":160,"cylinders":6,"consumptionWltp":"6,1 l/100 km"}]],
+[{"brand":"BMW","model":"M4","body":"Kupé","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G22_BMW_cennik_4.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/43.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-m/bmw-4-series-m-models/bmw-m4-coupe.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"M4 · 2 993 cm³","price":"96670 €","power":"353 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Manuálna","seats":4,"ps":480,"co2":233,"cylinders":6,"consumptionWltp":"10,3 l/100 km"},{"engine":"M4 Competition · 2 993 cm³","price":"103070 €","power":"375 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":510,"co2":224,"cylinders":6,"consumptionWltp":"9,9 l/100 km"},{"engine":"M4 Competition M xDrive · 2 993 cm³","price":"108120 €","power":"390 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":530,"co2":232,"cylinders":6,"consumptionWltp":"10,2 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 4 Cabrio","body":"Kabriolet","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G23_BMW_cennik_4_Cabrio.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G23_BMW_cennik_4_Cabrio.pdf.coredownload.pdf","image":"/photos/33.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G23_BMW_cennik_4_Cabrio.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"420i · 1 998 cm³","price":"63420 €","power":"135 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":184,"co2":152,"cylinders":4,"consumptionWltp":"6,7 l/100 km"},{"engine":"430i xDrive · 1 998 cm³","price":"71270 €","power":"180 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":245,"co2":166,"cylinders":4,"consumptionWltp":"7,3 l/100 km"},{"engine":"M440i xDrive · 2 998 cm³","price":"85570 €","power":"288 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":392,"co2":164,"cylinders":6,"consumptionWltp":"7,2 l/100 km"},{"engine":"420d · 1 995 cm³","price":"66120 €","power":"140 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":190,"co2":136,"cylinders":4,"consumptionWltp":"5,2 l/100 km"},{"engine":"430d · 2 993 cm³","price":"73270 €","power":"210 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":286,"co2":146,"cylinders":6,"consumptionWltp":"5,6 l/100 km"},{"engine":"M440d xDrive · 2 993 cm³","price":"86570 €","power":"250 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":340,"co2":167,"cylinders":6,"consumptionWltp":"6,4 l/100 km"}]],
+[{"brand":"BMW","model":"M4 Cabrio","body":"Kabriolet","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G23_BMW_cennik_4_Cabrio.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/44.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-m/bmw-4-series-m-models/bmw-m4-convertible.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"M4 Competition M xDrive · 2 993 cm³","price":"112820 €","power":"390 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":530,"co2":239,"cylinders":6,"consumptionWltp":"10,5 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 4 Gran Coupé","body":"Liftback","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G26_BMW_cennik_4_Gran_Coupe.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G26_BMW_cennik_4_Gran_Coupe.pdf.coredownload.pdf","image":"/photos/34.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G26_BMW_cennik_4_Gran_Coupe.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"420i · 1 998 cm³","price":"55670 €","power":"135 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":184,"co2":151,"cylinders":4,"consumptionWltp":"6,6 l/100 km"},{"engine":"430i xDrive · 1 998 cm³","price":"63520 €","power":"180 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":245,"co2":162,"cylinders":4,"consumptionWltp":"7,1 l/100 km"},{"engine":"M440i xDrive · 2 998 cm³","price":"77820 €","power":"288 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":392,"co2":166,"cylinders":6,"consumptionWltp":"7,3 l/100 km"},{"engine":"420d · 1 995 cm³","price":"58420 €","power":"140 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":190,"co2":131,"cylinders":4,"consumptionWltp":"5,0 l/100 km"},{"engine":"420d xDrive · 1 995 cm³","price":"61070 €","power":"140 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":190,"co2":139,"cylinders":4,"consumptionWltp":"5,3 l/100 km"},{"engine":"430d xDrive · 2 993 cm³","price":"68070 €","power":"210 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":286,"co2":151,"cylinders":6,"consumptionWltp":"5,8 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 5","body":"Sedan","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G60_BMW_cennik_5.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G60_BMW_cennik_5.pdf.coredownload.pdf","image":"/photos/35.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G60_BMW_cennik_5.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"520i · 1 998 cm³","price":"62420 €","power":"153 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":208,"co2":131,"cylinders":4,"consumptionWltp":"5,8 l/100 km"},{"engine":"520d · 1 995 cm³","price":"64770 €","power":"145 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":197,"co2":134,"cylinders":4,"consumptionWltp":"5,1 l/100 km"},{"engine":"520d xDrive · 1 995 cm³","price":"67520 €","power":"145 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":197,"co2":145,"cylinders":4,"consumptionWltp":"5,5 l/100 km"},{"engine":"540d xDrive · 2 993 cm³","price":"75270 €","power":"223 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":303,"co2":153,"cylinders":6,"consumptionWltp":"5,8 l/100 km"},{"engine":"530e · 1 998 cm³","price":"70020 €","power":"220 kW","fuel":"Plug-in hybrid","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":299,"co2":50,"cylinders":4,"consumptionWltp":"2,2 l/100 km"},{"engine":"530e xDrive · 1 998 cm³","price":"72720 €","power":"220 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":299,"co2":60,"cylinders":4,"consumptionWltp":"2,7 l/100 km"},{"engine":"550e xDrive · 2 998 cm³","price":"82420 €","power":"360 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":490,"co2":65,"cylinders":6,"consumptionWltp":"2,9 l/100 km"}]],
+[{"brand":"BMW","model":"i5","body":"Sedan","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G60_BMW_cennik_5.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/61.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-i/i5/bmw-i5-prehlad.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"i5 eDrive40","price":"73170 €","power":"250 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":340},{"engine":"i5 xDrive40","price":"78770 €","power":"290 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":394},{"engine":"i5 M60 xDrive","price":"104120 €","power":"442 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":601}]],
+[{"brand":"BMW","model":"M5","body":"Sedan","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G60_BMW_cennik_5.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/63.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-m/m5-series/bmw-m5-sedan.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"M5 · 4 395 cm³","price":"140020 €","power":"535 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":727,"co2":107,"cylinders":8,"consumptionWltp":"4,7 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 5 Touring","body":"Kombi","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G61_BMW_cennik_5_Touring.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G61_BMW_cennik_5_Touring.pdf.coredownload.pdf","image":"/photos/17.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G61_BMW_cennik_5_Touring.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"520i · 1 998 cm³","price":"64520 €","power":"153 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":208,"co2":141,"cylinders":4,"consumptionWltp":"6,2 l/100 km"},{"engine":"520d · 1 995 cm³","price":"66870 €","power":"145 kW","fuel":"Diesel","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":197,"co2":142,"cylinders":4,"consumptionWltp":"5,4 l/100 km"},{"engine":"520d xDrive · 1 995 cm³","price":"69620 €","power":"145 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":197,"co2":151,"cylinders":4,"consumptionWltp":"5,8 l/100 km"},{"engine":"540d xDrive · 2 993 cm³","price":"77370 €","power":"223 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":303,"co2":159,"cylinders":6,"consumptionWltp":"6,1 l/100 km"},{"engine":"530e · 1 998 cm³","price":"72120 €","power":"220 kW","fuel":"Plug-in hybrid","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":299,"co2":55,"cylinders":4,"consumptionWltp":"2,4 l/100 km"},{"engine":"530e xDrive · 1 998 cm³","price":"74820 €","power":"220 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":299,"co2":62,"cylinders":4,"consumptionWltp":"2,8 l/100 km"},{"engine":"550e xDrive · 2 998 cm³","price":"84520 €","power":"360 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":490,"co2":68,"cylinders":6,"consumptionWltp":"3,0 l/100 km"}]],
+[{"brand":"BMW","model":"i5 Touring","body":"Kombi","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G61_BMW_cennik_5_Touring.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/62.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-i/i5/bmw-i5-touring.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"i5 eDrive40","price":"75270 €","power":"250 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":340},{"engine":"i5 xDrive40","price":"80870 €","power":"290 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":394},{"engine":"i5 M60 xDrive","price":"106220 €","power":"442 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":601}]],
+[{"brand":"BMW","model":"M5 Touring","body":"Kombi","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G61_BMW_cennik_5_Touring.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/64.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-m/m5-series/bmw-m5-touring.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"M5 Touring · 4 395 cm³","price":"142070 €","power":"535 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":728,"co2":111,"cylinders":8,"consumptionWltp":"4,9 l/100 km"}]],
+[{"brand":"BMW","model":"Rad 7","body":"Sedan","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G70_BMW_cennik_7.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G70_BMW_cennik_7.pdf.coredownload.pdf","image":"/photos/18.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G70_BMW_cennik_7.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"740 xDrive · 2 998 cm³","price":"118270 €","power":"293 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":398,"co2":181,"cylinders":6,"consumptionWltp":"8,0 l/100 km"}]],
+[{"brand":"BMW","model":"i7","body":"Sedan","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/G70_BMW_cennik_7.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/60.webp","officialUrl":"https://www.bmw.sk/sk/all-models/7-series/sedan/bmw-i7-sedan.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"i7 eDrive50","price":"120270 €","power":"335 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":456,"consumptionWltp":"17,5 – 20,4 kWh/100 km"},{"engine":"i7 xDrive60","price":"140470 €","power":"400 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":544,"consumptionWltp":"17,6 – 20,8 kWh/100 km"},{"engine":"i7 M70 xDrive","price":"180270 €","power":"500 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":680,"consumptionWltp":"17,6 – 20,8 kWh/100 km"}]],
+[{"brand":"BMW","model":"X1","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U11_BMW_cennik_X1.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U11_BMW_cennik_X1.pdf.coredownload.pdf","image":"/photos/19.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U11_BMW_cennik_X1.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"X1 sDrive18i · 1 499 cm³","price":"44770 €","power":"100 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":136,"co2":144,"cylinders":3,"consumptionWltp":"6,4 l/100 km"},{"engine":"X1 sDrive20i · 1 499 cm³","price":"46870 €","power":"125 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":170,"co2":128,"cylinders":3,"consumptionWltp":"5,7 l/100 km"},{"engine":"X1 sDrive23i · 1 998 cm³","price":"53170 €","power":"160 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":218,"co2":143,"cylinders":4,"consumptionWltp":"6,3 l/100 km"},{"engine":"X1 M35i xDrive · 1 998 cm³","price":"64270 €","power":"221 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":300,"co2":175,"cylinders":4,"consumptionWltp":"7,7 l/100 km"},{"engine":"X1 sDrive18d · 1 995 cm³","price":"47370 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":150,"co2":131,"cylinders":4,"consumptionWltp":"5 l/100 km"},{"engine":"X1 sDrive20d · 1 995 cm³","price":"48470 €","power":"120 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":163,"co2":117,"cylinders":4,"consumptionWltp":"4,5 l/100 km"},{"engine":"X1 xDrive20d · 1 995 cm³","price":"50670 €","power":"120 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":163,"co2":125,"cylinders":4,"consumptionWltp":"4,8 l/100 km"},{"engine":"X1 xDrive23d · 1 995 cm³","price":"54020 €","power":"155 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":211,"co2":125,"cylinders":4,"consumptionWltp":"4,7 l/100 km"},{"engine":"X1 xDrive25e · 1 499 cm³","price":"52120 €","power":"180 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":245,"co2":54,"cylinders":3,"consumptionWltp":"2,4 l/100 km"},{"engine":"X1 xDrive30e · 1 499 cm³","price":"54170 €","power":"240 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":326,"co2":55,"cylinders":3,"consumptionWltp":"2,4 l/100 km"}]],
+[{"brand":"BMW","model":"iX1","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U11_BMW_cennik_X1.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/59.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-i/ix1/bmw-ix1.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"iX1 eDrive20","price":"48220 €","power":"150 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":204},{"engine":"iX1 xDrive30","price":"56020 €","power":"225 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":306}]],
+[{"brand":"BMW","model":"X2","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U10_BMW_cennik_X2.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U10_BMW_cennik_X2.pdf.coredownload.pdf","image":"/photos/20.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U10_BMW_cennik_X2.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"X2 sDrive20i · 1 499 cm³","price":"48220 €","power":"125 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":170,"co2":128,"cylinders":3,"consumptionWltp":"5,7 l/100 km"},{"engine":"X2 M35i xDrive · 1 998 cm³","price":"65570 €","power":"221 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":300,"co2":174,"cylinders":4,"consumptionWltp":"7,7 l/100 km"},{"engine":"X2 sDrive18d · 1 995 cm³","price":"48720 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":150,"co2":133,"cylinders":4,"consumptionWltp":"5,1 l/100 km"},{"engine":"X2 sDrive20d · 1 995 cm³","price":"49820 €","power":"120 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":163,"co2":119,"cylinders":4,"consumptionWltp":"4,5 l/100 km"}]],
+[{"brand":"BMW","model":"iX2","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/U10_BMW_cennik_X2.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/sk/all-models.html","image":"/photos/51.webp","officialUrl":"https://www.bmw.sk/sk/all-models/modely-i/ix2/bmw-ix2-overview.html","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"iX2 xDrive30","price":"57370 €","power":"225 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":306}]],
+[{"brand":"BMW","model":"X3","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G45_BMW_cennik_X31.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G45_BMW_cennik_X31.pdf.coredownload.pdf","image":"/photos/21.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G45_BMW_cennik_X31.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"X3 20 xDrive · 1 998 cm³","price":"60520 €","power":"153 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":208,"co2":156,"cylinders":4,"consumptionWltp":"6,9 l/100 km"},{"engine":"X3 M50 xDrive · 2 998 cm³","price":"84820 €","power":"293 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":398,"co2":177,"cylinders":6,"consumptionWltp":"7,8 l/100 km"},{"engine":"X3 20d xDrive · 1 995 cm³","price":"62570 €","power":"145 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":197,"co2":154,"cylinders":4,"consumptionWltp":"5,9 l/100 km"},{"engine":"X3 40d xDrive · 2 993 cm³","price":"69820 €","power":"223 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":303,"co2":162,"cylinders":6,"consumptionWltp":"6,2 l/100 km"},{"engine":"X3 30e xDrive · 1 998 cm³","price":"66420 €","power":"220 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":299,"co2":65,"cylinders":4,"consumptionWltp":"2,9 l/100 km"}]],
+[{"brand":"BMW","model":"X5","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G65_BMW_cennik_X5.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G65_BMW_cennik_X5.pdf.coredownload.pdf","image":"/photos/23.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G65_BMW_cennik_X5.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"X5 40 xDrive · 2 998 cm³","price":"95820 €","power":"294 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":400,"co2":199,"cylinders":6,"consumptionWltp":"8,8 l/100 km"},{"engine":"X5 40d xDrive · 2 993 cm³","price":"94320 €","power":"230 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":313,"co2":186,"cylinders":6,"consumptionWltp":"7,1 l/100 km"}]],
+[{"brand":"BMW","model":"X6","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G06_BMW_cennik_X61.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G06_BMW_cennik_X61.pdf.coredownload.pdf","image":"/photos/24.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G06_BMW_cennik_X61.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"X6 xDrive40i · 2 998 cm³","price":"97720 €","power":"280 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":381,"co2":194,"cylinders":6,"consumptionWltp":"8,6 l/100 km"},{"engine":"X6 M60i xDrive · 4 395 cm³","price":"121120 €","power":"390 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":530,"co2":267,"cylinders":8,"consumptionWltp":"11,7 l/100 km"},{"engine":"X6 xDrive30d · 2 993 cm³","price":"96070 €","power":"219 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":298,"co2":189,"cylinders":6,"consumptionWltp":"7,2 l/100 km"},{"engine":"X6 xDrive40d · 2 993 cm³","price":"101320 €","power":"259 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":352,"co2":190,"cylinders":6,"consumptionWltp":"7,2 l/100 km"},{"engine":"X6 M Competition · 4 395 cm³","price":"160020 €","power":"460 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":625,"co2":285,"cylinders":8,"consumptionWltp":"12,6 l/100 km"}]],
+[{"brand":"BMW","model":"X7","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G07_BMW_cennik_X71.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G07_BMW_cennik_X71.pdf.coredownload.pdf","image":"/photos/25.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G07_BMW_cennik_X71.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"X7 xDrive40i · 2 998 cm³","price":"107120 €","power":"280 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":7,"ps":381,"co2":220,"cylinders":6,"consumptionWltp":"9,7 l/100 km"},{"engine":"X7 M60i xDrive · 4 395 cm³","price":"135820 €","power":"390 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":7,"ps":530,"co2":276,"cylinders":8,"consumptionWltp":"12,1 l/100 km"},{"engine":"X7 xDrive40d · 2 993 cm³","price":"109270 €","power":"259 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":7,"ps":352,"co2":211,"cylinders":6,"consumptionWltp":"8,0 l/100 km"}]],
+[{"brand":"BMW","model":"XM","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G09_BMW_cennik_XM1.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G09_BMW_cennik_XM1.pdf.coredownload.pdf","image":"/photos/26.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/topics/pricelists-brochures/pricelists/pricelists_2026/G09_BMW_cennik_XM1.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"XM 50e · 2 998 cm³","price":"136170 €","power":"350 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":476,"co2":100,"cylinders":6,"consumptionWltp":"4,4 l/100 km"},{"engine":"XM Label · 4 395 cm³","price":"187570 €","power":"550 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":748,"co2":115,"cylinders":8,"consumptionWltp":"5,1 l/100 km"}]],
+[{"brand":"BMW","model":"iX","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/I20_BMW_cennik_iX.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/I20_BMW_cennik_iX.pdf.coredownload.pdf","image":"/photos/27.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/I20_BMW_cennik_iX.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"iX xDrive45","price":"83870 €","power":"300 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":408,"consumptionWltp":"17,8 - 21,8 kWh/100 km"},{"engine":"iX xDrive60","price":"100570 €","power":"400 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":544,"consumptionWltp":"17,9 - 21,9 kWh/100 km"},{"engine":"iX M70 xDrive","price":"125620 €","power":"485 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":659,"consumptionWltp":"20,6 - 23,6 kWh/100 km"}]],
+[{"brand":"BMW","model":"iX3","body":"SUV","priceSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/NA5_BMW_cennik_iX3.pdf.coredownload.pdf","photoSource":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/NA5_BMW_cennik_iX3.pdf.coredownload.pdf","image":"/photos/28.webp","officialUrl":"https://www.bmw.sk/content/dam/bmw/marketSK/bmw_sk/pricelists/pricelist-jul-2026/NA5_BMW_cennik_iX3.pdf.coredownload.pdf","priceNote":"V cene je zahrnutých 370 € za dopravu a prípravu vozidla."},[{"engine":"iX3 40 sDrive","price":"62220 €","power":"235 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":320,"consumptionWltp":"14,6 - 17,0 kWh/100 km"},{"engine":"iX3 50 xDrive","price":"69270 €","power":"345 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":469,"consumptionWltp":"15,1 - 17,0 kWh/100 km"}]],
+[{"brand":"Škoda","model":"Peaq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Peaq_cennik.pdf?202611181042","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Peaq_cennik.pdf?202611181042","image":"/photos/113.webp","officialUrl":"https://www.skoda-auto.sk/modely/peaq/peaq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Peaq_technickeudaje.pdf?202606231913"},[{"engine":"Elektromotor · 91 kWh","price":"56890 €","power":"210 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"rangeKm":646,"lengthMm":4874,"trunkLiters":935},{"engine":"Elektromotor · 91 kWh","price":"59890 €","power":"220 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"rangeKm":612,"lengthMm":4874,"trunkLiters":935}]],
+[{"brand":"Škoda","model":"Enyaq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Nova-Skoda_Enyaq_cennik.pdf?202612100955","photoSource":"https://www.skoda-auto.sk/","image":"/photos/127.webp","officialUrl":"https://www.skoda-auto.sk/modely/enyaq/enyaq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Nova-Skoda_Enyaq_technickeudaje.pdf?202604200947"},[{"engine":"Elektromotor · 61 kWh","price":"44590 €","power":"140 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"rangeKm":456,"lengthMm":4658,"trunkLiters":585},{"engine":"Elektromotor · 82 kWh","price":"49080 €","power":"210 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"rangeKm":584,"lengthMm":4658,"trunkLiters":585},{"engine":"Elektromotor · 82 kWh","price":"51930 €","power":"220 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"rangeKm":584,"lengthMm":4658,"trunkLiters":585}]],
+[{"brand":"Škoda","model":"Enyaq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Nova-Skoda_Enyaq-RS_cennik.pdf?202612100956","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Nova-Skoda_Enyaq-RS_cennik.pdf?202612100956","image":"/photos/116.webp","officialUrl":"https://www.skoda-auto.sk/modely/enyaq/enyaq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Nova-Skoda_Enyaq-RS_technickeudaje.pdf?202604200946"},[{"engine":"Elektromotor · 82 kWh","price":"59170 €","power":"250 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"rangeKm":565,"trim":"RS","lengthMm":4660,"trunkLiters":585}]],
+[{"brand":"Škoda","model":"Elroq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Elroq_cennik.pdf?202612170947","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Elroq_cennik.pdf?202612170947","image":"/photos/117.webp","officialUrl":"https://www.skoda-auto.sk/modely/elroq/elroq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Elroq_technickeudaje.pdf?202604200958"},[{"engine":"Elektromotor · 61 kWh","price":"38440 €","power":"140 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"lengthMm":4488,"trunkLiters":470},{"engine":"Elektromotor · 82 kWh","price":"44830 €","power":"210 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"lengthMm":4488,"trunkLiters":470},{"engine":"Elektromotor · 82 kWh","price":"47540 €","power":"220 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"lengthMm":4488,"trunkLiters":470}]],
+[{"brand":"Škoda","model":"Elroq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Elroq-RS_cennik.pdf?202612100941","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Elroq-RS_cennik.pdf?202612100941","image":"/photos/118.webp","officialUrl":"https://www.skoda-auto.sk/modely/elroq/elroq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Elroq-RS_technickeudaje.pdf?202604200958"},[{"engine":"Elektromotor · 82 kWh","price":"54370 €","power":"250 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"rangeKm":554,"trim":"RS","lengthMm":4488,"trunkLiters":470}]],
+[{"brand":"Škoda","model":"Epiq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Epiq_cennik.pdf?202612170934","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Epiq_cennik.pdf?202612170934","image":"/photos/119.webp","officialUrl":"https://www.skoda-auto.sk/modely/epiq/epiq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Epiq_technickeudaje.pdf?202610071400"},[{"engine":"Elektromotor · 38,5 kWh","price":"26190 €","power":"85 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"rangeKm":325,"lengthMm":4171,"trunkLiters":475},{"engine":"Elektromotor · 38,5 kWh","price":"28490 €","power":"99 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"rangeKm":328,"lengthMm":4171,"trunkLiters":475},{"engine":"Elektromotor · 55 kWh","price":"33490 €","power":"155 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"rangeKm":441,"lengthMm":4171,"trunkLiters":475}]],
+[{"brand":"Škoda","model":"Kodiaq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Kodiaq-NG_cennik.pdf?202610291316","photoSource":"https://www.skoda-auto.sk/","image":"/photos/128.webp","officialUrl":"https://www.skoda-auto.sk/modely/kodiaq/kodiaq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Kodiaq-NG_technickeudaje.pdf?202611301216"},[{"engine":"1.5 TSI m-HEV","price":"41990 €","power":"118 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":160,"lengthMm":4758,"trunkLiters":910},{"engine":"2.0 TSI","price":"47430 €","power":"150 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":204,"lengthMm":4758,"trunkLiters":910},{"engine":"2.0 TDI SCR EVO","price":"44860 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4758,"trunkLiters":910},{"engine":"2.0 TDI SCR EVO","price":"48960 €","power":"142 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":193,"lengthMm":4758,"trunkLiters":910}]],
+[{"brand":"Škoda","model":"Kodiaq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Kodiaq-NG-RS_cennik.pdf?202610291317","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Kodiaq-NG-RS_cennik.pdf?202610291317","image":"/photos/120.webp","officialUrl":"https://www.skoda-auto.sk/modely/kodiaq/kodiaq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Kodiaq-NG-RS_technickeudaje.pdf?202611091501"},[{"engine":"2.0 TSI","price":"61520 €","power":"195 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":265,"trim":"RS","lengthMm":4761,"trunkLiters":910}]],
+[{"brand":"Škoda","model":"Karoq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Karoq_cennik.pdf?202612021637","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Karoq_cennik.pdf?202612021637","image":"/photos/121.webp","officialUrl":"https://www.skoda-auto.sk/modely/karoq/karoq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Karoq_technickeudaje.pdf?202607161253"},[{"engine":"1.0 TSI EVO","price":"28590 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":115,"lengthMm":4390,"trunkLiters":521},{"engine":"1.5 TSI ACT EVO","price":"30280 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":150,"lengthMm":4390,"trunkLiters":521},{"engine":"1.5 TSI ACT EVO","price":"32510 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4390,"trunkLiters":521},{"engine":"2.0 TSI EVO","price":"41740 €","power":"140 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":190,"lengthMm":4390,"trunkLiters":500},{"engine":"2.0 TDI EVO SCR","price":"31260 €","power":"85 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":115,"lengthMm":4390,"trunkLiters":521},{"engine":"2.0 TDI EVO SCR","price":"35900 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4390,"trunkLiters":521},{"engine":"2.0 TDI EVO SCR","price":"37580 €","power":"110 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4390,"trunkLiters":500}]],
+[{"brand":"Škoda","model":"Kamiq","body":"SUV","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Kamiq-FL_cennik.pdf?202612011104","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Kamiq-FL_cennik.pdf?202612011104","image":"/photos/122.webp","officialUrl":"https://www.skoda-auto.sk/modely/kamiq/kamiq","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Kamiq-FL_technickeudaje.pdf?202604081106"},[{"engine":"1.0 TSI","price":"20640 €","power":"70 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"5-stupňová manuálna","seats":5,"ps":95,"lengthMm":4241,"trunkLiters":400},{"engine":"1.0 TSI","price":"22090 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":116,"lengthMm":4241,"trunkLiters":400},{"engine":"1.0 TSI","price":"24140 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":116,"lengthMm":4241,"trunkLiters":400},{"engine":"1.5 TSI","price":"25240 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":150,"lengthMm":4241,"trunkLiters":400},{"engine":"1.5 TSI","price":"27340 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4241,"trunkLiters":400}]],
+[{"brand":"Škoda","model":"Superb","body":"Liftback","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Superb-NG_cennik.pdf?202611261548","photoSource":"https://www.skoda-auto.sk/","image":"/photos/125.webp","officialUrl":"https://www.skoda-auto.sk/modely/superb/superb","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Superb-NG_technickeudaje.pdf?202611301223"},[{"engine":"1.5 TSI m-HEV","price":"41860 €","power":"118 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":160,"lengthMm":4912,"trunkLiters":645},{"engine":"2.0 TSI","price":"45030 €","power":"150 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":204,"lengthMm":4912,"trunkLiters":645},{"engine":"2.0 TSI","price":"49700 €","power":"195 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":265,"lengthMm":4912,"trunkLiters":645},{"engine":"2.0 TDI SCR EVO","price":"45340 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4912,"trunkLiters":645},{"engine":"2.0 TDI SCR EVO","price":"50060 €","power":"142 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":193,"lengthMm":4912,"trunkLiters":645}]],
+[{"brand":"Škoda","model":"Superb Combi","body":"Kombi","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Superb-NG_cennik.pdf?202611261548","photoSource":"https://www.skoda-auto.sk/","image":"/photos/126.webp","officialUrl":"https://www.skoda-auto.sk/modely/superb/superb-combi","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Superb-NG_technickeudaje.pdf?202611301223"},[{"engine":"1.5 TSI m-HEV","price":"43420 €","power":"118 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":160,"lengthMm":4902,"trunkLiters":690},{"engine":"2.0 TSI","price":"46590 €","power":"150 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":204,"lengthMm":4902,"trunkLiters":690},{"engine":"2.0 TSI","price":"51260 €","power":"195 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":265,"lengthMm":4902,"trunkLiters":690},{"engine":"2.0 TDI SCR EVO","price":"46900 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4902,"trunkLiters":690},{"engine":"2.0 TDI SCR EVO","price":"51620 €","power":"142 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":193,"lengthMm":4902,"trunkLiters":690}]],
+[{"brand":"Škoda","model":"Octavia","body":"Liftback","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Octavia-FL_cennik.pdf?202612171016","photoSource":"https://www.skoda-auto.sk/","image":"/photos/123.webp","officialUrl":"https://www.skoda-auto.sk/modely/octavia/octavia","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Octavia-FL_technickeudaje.pdf?202612011507"},[{"engine":"1.5 TSI","price":"25700 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":115,"lengthMm":4698,"trunkLiters":600},{"engine":"1.5 TSI m-HEV","price":"28320 €","power":"85 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":115,"lengthMm":4698,"trunkLiters":600},{"engine":"1.5 TSI HEV","price":"32400 €","power":"100 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"1-stupňová automatická","seats":5,"ps":136,"lengthMm":4698,"trunkLiters":460},{"engine":"1.5 TSI","price":"27860 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":150,"lengthMm":4698,"trunkLiters":600},{"engine":"1.5 TSI m-HEV","price":"30470 €","power":"110 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4698,"trunkLiters":600},{"engine":"1.5 TSI HEV","price":"34460 €","power":"125 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"1-stupňová automatická","seats":5,"ps":170,"lengthMm":4698,"trunkLiters":460},{"engine":"2.0 TSI","price":"36800 €","power":"150 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":204,"lengthMm":4698,"trunkLiters":600},{"engine":"2.0 TDI","price":"28950 €","power":"85 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":115,"lengthMm":4698,"trunkLiters":600},{"engine":"2.0 TDI","price":"34800 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4698,"trunkLiters":600}]],
+[{"brand":"Škoda","model":"Octavia Combi","body":"Kombi","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Octavia-FL_cennik.pdf?202612171016","photoSource":"https://www.skoda-auto.sk/","image":"/photos/124.webp","officialUrl":"https://www.skoda-auto.sk/modely/octavia/octavia-combi","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Octavia-FL_technickeudaje.pdf?202612011507"},[{"engine":"1.5 TSI","price":"26680 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":115,"lengthMm":4698,"trunkLiters":640},{"engine":"1.5 TSI m-HEV","price":"29290 €","power":"85 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":115,"lengthMm":4698,"trunkLiters":640},{"engine":"1.5 TSI HEV","price":"33370 €","power":"100 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"1-stupňová automatická","seats":5,"ps":136,"lengthMm":4698,"trunkLiters":485},{"engine":"1.5 TSI","price":"28830 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":150,"lengthMm":4698,"trunkLiters":640},{"engine":"1.5 TSI m-HEV","price":"31440 €","power":"110 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4698,"trunkLiters":640},{"engine":"1.5 TSI HEV","price":"35430 €","power":"125 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"1-stupňová automatická","seats":5,"ps":170,"lengthMm":4698,"trunkLiters":485},{"engine":"2.0 TSI","price":"37770 €","power":"150 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"7-stupňová automatická DSG","seats":5,"ps":204,"lengthMm":4698,"trunkLiters":640},{"engine":"2.0 TDI","price":"29940 €","power":"85 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":115,"lengthMm":4698,"trunkLiters":640},{"engine":"2.0 TDI","price":"35770 €","power":"110 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4698,"trunkLiters":640}]],
+[{"brand":"Škoda","model":"Octavia","body":"Liftback","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Octavia-FL-RS_cennik.pdf?202612171018","photoSource":"https://www.skoda-auto.sk/","image":"/photos/123.webp","officialUrl":"https://www.skoda-auto.sk/modely/octavia/octavia","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Octavia-FL-RS_technickeudaje.pdf?202607161025"},[{"engine":"2.0 TSI","price":"41770 €","power":"195 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":265,"trim":"RS","lengthMm":4709,"trunkLiters":600}]],
+[{"brand":"Škoda","model":"Octavia Combi","body":"Kombi","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Octavia-FL-RS_cennik.pdf?202612171018","photoSource":"https://www.skoda-auto.sk/","image":"/photos/124.webp","officialUrl":"https://www.skoda-auto.sk/modely/octavia/octavia-combi","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Octavia-FL-RS_technickeudaje.pdf?202607161025"},[{"engine":"2.0 TSI","price":"42700 €","power":"195 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":265,"trim":"RS","lengthMm":4709,"trunkLiters":640}]],
+[{"brand":"Škoda","model":"Scala","body":"Hatchback","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Scala-FL_cennik.pdf?202612011103","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Scala-FL_cennik.pdf?202612011103","image":"/photos/114.webp","officialUrl":"https://www.skoda-auto.sk/modely/scala/scala","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Scala-FL_technickeudaje.pdf?202604081104"},[{"engine":"1.0 TSI","price":"19430 €","power":"70 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"5-stupňová manuálna","seats":5,"ps":95,"lengthMm":4362,"trunkLiters":467},{"engine":"1.0 TSI","price":"20580 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":116,"lengthMm":4362,"trunkLiters":467},{"engine":"1.0 TSI","price":"22540 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":116,"lengthMm":4362,"trunkLiters":467},{"engine":"1.5 TSI","price":"23670 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":150,"lengthMm":4362,"trunkLiters":467},{"engine":"1.5 TSI","price":"25780 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4362,"trunkLiters":467}]],
+[{"brand":"Škoda","model":"Fabia","body":"Hatchback","priceSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Fabia_cennik.pdf?202612011102","photoSource":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/cenniky/Skoda_Fabia_cennik.pdf?202612011102","image":"/photos/115.webp","officialUrl":"https://www.skoda-auto.sk/modely/fabia/fabia","tech":"https://webapps.skoda-auto.sk/Cenniky-a-katalogy/techdata/Skoda_Fabia_technickeudaje.pdf?202604081015"},[{"engine":"1.0 MPI","price":"16960 €","power":"59 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"5-stupňová manuálna","seats":5,"ps":80,"lengthMm":4108,"trunkLiters":380},{"engine":"1.0 TSI","price":"17700 €","power":"70 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"5-stupňová manuálna","seats":5,"ps":95,"lengthMm":4108,"trunkLiters":380},{"engine":"1.0 TSI","price":"18100 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"6-stupňová manuálna","seats":5,"ps":116,"lengthMm":4108,"trunkLiters":380},{"engine":"1.0 TSI","price":"20170 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":116,"lengthMm":4108,"trunkLiters":380},{"engine":"1.5 TSI","price":"21860 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"7-stupňová automatická DSG","seats":5,"ps":150,"lengthMm":4108,"trunkLiters":380}]],
+[{"brand":"Hyundai","model":"i20","body":"Hatchback","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-i20-PE-MY27-2026-11pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-i20-PE-MY27-2026-11pdf","image":"/photos/65.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-i20-PE-MY27-2026-11pdf","modelYear":2027},[{"engine":"1.0 T-GDi","price":"18440 €","power":"66 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5,"ps":90,"lengthMm":4065,"widthMm":1775,"wheelbaseMm":2580,"trunkLiters":352,"sprint":11.5,"maxKmh":181,"consumptionWltp":"5,7 – 6,0 l/100 km"},{"engine":"1.0 T-GDi","price":"19940 €","power":"66 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":90,"lengthMm":4065,"widthMm":1775,"wheelbaseMm":2580,"trunkLiters":352,"sprint":12.8,"maxKmh":179,"consumptionWltp":"5,7 – 6,0 l/100 km"}]],
+[{"brand":"Hyundai","model":"i30","body":"Hatchback","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-i30-PE2-MY27-2026-11pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-i30-PE2-MY27-2026-11pdf","image":"/photos/66.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-i30-PE2-MY27-2026-11pdf","modelYear":2027},[{"engine":"1.0 T-GDi","price":"21940 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5,"ps":115,"lengthMm":4340,"widthMm":1795,"wheelbaseMm":2650,"trunkLiters":395,"sprint":11.7,"maxKmh":185,"consumptionWltp":"5,7 – 6,1 l/100 km"},{"engine":"1.6 T-GDi","price":"26090 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":150,"lengthMm":4340,"widthMm":1795,"wheelbaseMm":2650,"trunkLiters":395,"sprint":8.9,"maxKmh":206,"consumptionWltp":"6,1 – 6,8 l/100 km"}]],
+[{"brand":"Hyundai","model":"i30 Kombi","body":"Kombi","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-i30-PE2-Kombi-MY27-2026-11pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-i30-PE2-Kombi-MY27-2026-11pdf","image":"/photos/72.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-i30-PE2-Kombi-MY27-2026-11pdf","modelYear":2027},[{"engine":"1.0 T-GDi","price":"22940 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5,"ps":115,"lengthMm":4585,"widthMm":1795,"wheelbaseMm":2650,"trunkLiters":602,"sprint":11.9,"maxKmh":185,"consumptionWltp":"5,7 – 6,1 l/100 km"},{"engine":"1.6 T-GDi","price":"27090 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":150,"lengthMm":4585,"widthMm":1795,"wheelbaseMm":2650,"trunkLiters":602,"sprint":9.1,"maxKmh":208,"consumptionWltp":"6,1 – 6,8 l/100 km"}]],
+[{"brand":"Hyundai","model":"Bayon","body":"SUV","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-BAYON-PE-MY27-2026-12pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-BAYON-PE-MY27-2026-12pdf","image":"/photos/73.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-BAYON-PE-MY27-2026-12pdf","modelYear":2027},[{"engine":"1.0 T-GDi","price":"20490 €","power":"66 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5,"ps":90,"lengthMm":4180,"widthMm":1775,"wheelbaseMm":2580,"trunkLiters":411,"sprint":11.9,"maxKmh":174,"consumptionWltp":"5,8 – 6,1 l/100 km"},{"engine":"1.0 T-GDi","price":"22240 €","power":"66 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":90,"lengthMm":4180,"widthMm":1775,"wheelbaseMm":2580,"trunkLiters":411,"sprint":13.3,"maxKmh":172,"consumptionWltp":"5,7 – 6,1 l/100 km"}]],
+[{"brand":"Hyundai","model":"Kona","body":"SUV","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-KONA-MY27-2026-10pdfpdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-KONA-MY27-2026-10pdfpdf","image":"/photos/74.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-KONA-MY27-2026-10pdfpdf","modelYear":2027},[{"engine":"1.0 T-GDi","price":"25340 €","power":"85 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5,"ps":115,"lengthMm":4350,"widthMm":1825,"wheelbaseMm":2660,"trunkLiters":466},{"engine":"1.6 T-GDi","price":"27140 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5,"ps":150,"lengthMm":4350,"widthMm":1825,"wheelbaseMm":2660,"trunkLiters":466},{"engine":"1.6 T-GDi","price":"29140 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":150,"lengthMm":4350,"widthMm":1825,"wheelbaseMm":2660,"trunkLiters":466},{"engine":"1.6 T-GDi","price":"34040 €","power":"132 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":180,"lengthMm":4350,"widthMm":1825,"wheelbaseMm":2660,"trunkLiters":466},{"engine":"1.6 T-GDi","price":"34340 €","power":"132 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":180,"lengthMm":4350,"widthMm":1825,"wheelbaseMm":2660,"trunkLiters":466}]],
+[{"brand":"Hyundai","model":"Tucson","body":"SUV","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-TUCSON-FL-ICE-HEV-PHEV-MY27-2026-12pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-TUCSON-FL-ICE-HEV-PHEV-MY27-2026-12pdf","image":"/photos/75.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-TUCSON-FL-ICE-HEV-PHEV-MY27-2026-12pdf","modelYear":2027},[{"engine":"1.6 T-GDi","price":"32740 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5,"ps":150,"lengthMm":4525,"widthMm":1865,"wheelbaseMm":2680},{"engine":"1.6 T-GDi","price":"35440 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":150,"lengthMm":4525,"widthMm":1865,"wheelbaseMm":2680},{"engine":"1.6 T-GDi","price":"37240 €","power":"132 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":180,"lengthMm":4525,"widthMm":1865,"wheelbaseMm":2680},{"engine":"1.6 T-GDi HEV","price":"38690 €","power":"176 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":239,"lengthMm":4525,"widthMm":1865,"wheelbaseMm":2680},{"engine":"1.6 CRDi MHEV","price":"40140 €","power":"100 kW","fuel":"Mild hybrid (nafta)","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":136,"lengthMm":4525,"widthMm":1865,"wheelbaseMm":2680},{"engine":"1.6 CRDi MHEV","price":"41940 €","power":"100 kW","fuel":"Mild hybrid (nafta)","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":136,"lengthMm":4525,"widthMm":1865,"wheelbaseMm":2680},{"engine":"1.6 T-GDi HEV","price":"42190 €","power":"176 kW","fuel":"Hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":239,"lengthMm":4525,"widthMm":1865,"wheelbaseMm":2680},{"engine":"1.6 T-GDi PHEV","price":"45040 €","power":"212 kW","fuel":"Plug-in hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":288,"lengthMm":4525,"widthMm":1865,"wheelbaseMm":2680},{"engine":"1.6 T-GDi PHEV","price":"46840 €","power":"212 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":288,"lengthMm":4525,"widthMm":1865,"wheelbaseMm":2680}]],
+[{"brand":"Hyundai","model":"Santa Fe","body":"SUV","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-SANTA-FE-HEV-PHEV-MY27-2026-11pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-SANTA-FE-HEV-PHEV-MY27-2026-11pdf","image":"/photos/76.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-SANTA-FE-HEV-PHEV-MY27-2026-11pdf","modelYear":2027},[{"engine":"1.6 T-GDi HEV","price":"48890 €","power":"176 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":239,"lengthMm":4830,"widthMm":1900,"wheelbaseMm":2815},{"engine":"1.6 T-GDi HEV","price":"54690 €","power":"176 kW","fuel":"Hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":239,"lengthMm":4830,"widthMm":1900,"wheelbaseMm":2815},{"engine":"1.6 T-GDi PHEV","price":"62790 €","power":"212 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":288,"lengthMm":4830,"widthMm":1900,"wheelbaseMm":2815}]],
+[{"brand":"Hyundai","model":"Inster","body":"SUV","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-INSTER-MY27-2026-10pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-INSTER-MY27-2026-10pdf","image":"/photos/77.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-INSTER-MY27-2026-10pdf","modelYear":2027},[{"engine":"Elektromotor · 42 kWh","price":"24850 €","power":"71 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":4,"ps":97,"lengthMm":3825,"widthMm":1610,"wheelbaseMm":2580,"rangeKm":327},{"engine":"Elektromotor · 49 kWh","price":"26650 €","power":"84 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":4,"ps":115,"lengthMm":3825,"widthMm":1610,"wheelbaseMm":2580,"rangeKm":370}]],
+[{"brand":"Hyundai","model":"IONIQ 3","body":"Hatchback","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-3-2026-11pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-3-2026-11pdf","image":"/photos/78.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-3-2026-11pdf"},[{"engine":"Elektromotor · 42,2 kWh","price":"29990 €","power":"108 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":147,"lengthMm":4155,"widthMm":1800,"wheelbaseMm":2680,"rangeKm":344},{"engine":"Elektromotor · 61 kWh","price":"33990 €","power":"100 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":135,"lengthMm":4155,"widthMm":1800,"wheelbaseMm":2680,"rangeKm":497}]],
+[{"brand":"Hyundai","model":"Kona Electric","body":"SUV","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-KONA-EV-MY27-2026-11-13pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-KONA-EV-MY27-2026-11-13pdf","image":"/photos/79.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-KONA-EV-MY27-2026-11-13pdf","modelYear":2027},[{"engine":"Elektromotor · 48,6 kWh","price":"37490 €","power":"99 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":135,"lengthMm":4355,"widthMm":1825,"wheelbaseMm":2660,"trunkLiters":466},{"engine":"Elektromotor · 64,8 kWh","price":"44690 €","power":"150 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"ps":204,"lengthMm":4355,"widthMm":1825,"wheelbaseMm":2660,"trunkLiters":466}]],
+[{"brand":"Hyundai","model":"IONIQ 5","body":"SUV","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-5-PE-MY27-2026-09pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-5-PE-MY27-2026-09pdf","image":"/photos/67.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-5-PE-MY27-2026-09pdf","modelYear":2027},[{"engine":"Elektromotor · 63 kWh","price":"48340 €","power":"125 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":170,"lengthMm":4655,"widthMm":1890,"wheelbaseMm":3000},{"engine":"Elektromotor · 84 kWh","price":"51340 €","power":"168 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":229,"lengthMm":4655,"widthMm":1890,"wheelbaseMm":3000},{"engine":"Elektromotor · 84 kWh","price":"57640 €","power":"239 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":325,"lengthMm":4655,"widthMm":1890,"wheelbaseMm":3000}]],
+[{"brand":"Hyundai","model":"IONIQ 5 N","body":"SUV","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-5-N-MY27-2026-07pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-5-N-MY27-2026-07pdf","image":"/photos/68.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-5-N-MY27-2026-07pdf","priceNote":"Výkon s funkciou N Grin Boost.","modelYear":2027},[{"engine":"Elektromotor · 84 kWh","price":"78890 €","power":"478 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":650,"lengthMm":4715,"widthMm":1940,"wheelbaseMm":3000}]],
+[{"brand":"Hyundai","model":"IONIQ 6","body":"Sedan","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-6-FL-2026-07pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-6-FL-2026-07pdf","image":"/photos/69.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-6-FL-2026-07pdf"},[{"engine":"Elektromotor · 63 kWh","price":"48090 €","power":"125 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":170,"lengthMm":4925,"widthMm":1880,"wheelbaseMm":2950,"rangeKm":521},{"engine":"Elektromotor · 84 kWh","price":"55690 €","power":"168 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":229,"lengthMm":4925,"widthMm":1880,"wheelbaseMm":2950,"rangeKm":680},{"engine":"Elektromotor · 84 kWh","price":"63690 €","power":"239 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":325,"lengthMm":4925,"widthMm":1880,"wheelbaseMm":2950}]],
+[{"brand":"Hyundai","model":"IONIQ 6 N","body":"Sedan","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-6-N-2026-07pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-6-N-2026-07pdf","image":"/photos/70.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-6-N-2026-07pdf","priceNote":"Výkon s funkciou N Grin Boost."},[{"engine":"Elektromotor · 84 kWh","price":"78890 €","power":"478 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":650,"lengthMm":4935,"widthMm":1940,"wheelbaseMm":2965,"trunkLiters":371,"rangeKm":487}]],
+[{"brand":"Hyundai","model":"IONIQ 9","body":"SUV","priceSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-9-MY27-2026-08pdf","photoSource":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-9-MY27-2026-08pdf","image":"/photos/71.webp","officialUrl":"https://dmassets.hyundai.com/is/content/hyundaiautoever/cennik_technicke-udaje-Hyundai-IONIQ-9-MY27-2026-08pdf","modelYear":2027},[{"engine":"Elektromotor · 110,3 kWh","price":"69950 €","power":"160 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":7,"ps":218,"lengthMm":5060,"widthMm":1980,"wheelbaseMm":3130,"trunkLiters":338},{"engine":"Elektromotor · 110,3 kWh","price":"81450 €","power":"226 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":7,"ps":308,"lengthMm":5060,"widthMm":1980,"wheelbaseMm":3130,"trunkLiters":338},{"engine":"Elektromotor · 110,3 kWh","price":"86450 €","power":"314 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":7,"ps":428,"lengthMm":5060,"widthMm":1980,"wheelbaseMm":3130,"trunkLiters":338}]],
+[{"brand":"Kia","model":"Picanto","body":"Hatchback","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Picanto_MY27_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Picanto_MY27_4Q2026.pdf","image":"/photos/80.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Picanto_MY27_4Q2026.pdf","modelYear":2027},[{"engine":"1,0 GDi","price":"15890 €","power":"50 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5}]],
+[{"brand":"Kia","model":"Stonic","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_Stonic_PE_MY27.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_Stonic_PE_MY27.pdf","image":"/photos/81.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_Stonic_PE_MY27.pdf","modelYear":2027},[{"engine":"1,0 T-GDi","price":"20190 €","power":"74 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"1,0 T-GDi","price":"22390 €","power":"74 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"K4","body":"Hatchback","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_K4_MY26_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_K4_MY26_4Q2026.pdf","image":"/photos/92.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_K4_MY26_4Q2026.pdf","modelYear":2026},[{"engine":"1,0 T-GDi","price":"22590 €","power":"84 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"1,0 T-GDi MHEV","price":"24990 €","power":"84 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi","price":"25790 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi","price":"30690 €","power":"132 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"K4","body":"Hatchback","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_K4_HEV_MY27.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_K4_HEV_MY27.pdf","image":"/photos/95.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_K4_HEV_MY27.pdf","modelYear":2027},[{"engine":"1,6 GDi HEV","price":"28340 €","power":"113 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"K4 Sportswagon","body":"Kombi","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_K4_SW_MY26_4Q2026_2.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_K4_SW_MY26_4Q2026_2.pdf","image":"/photos/96.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_K4_SW_MY26_4Q2026_2.pdf","modelYear":2026},[{"engine":"1,0 T-GDi","price":"24290 €","power":"84 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"1,0 T-GDi MHEV","price":"26990 €","power":"84 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi","price":"27490 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi","price":"32390 €","power":"132 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"K4 Sportswagon","body":"Kombi","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_K4_SW_HEV_MY27.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_K4_SW_HEV_MY27.pdf","image":"/photos/97.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_K4_SW_HEV_MY27.pdf","modelYear":2027},[{"engine":"1,6 GDi HEV","price":"30040 €","power":"113 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"XCeed","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_XCeed_PE2_MY27_4Q2026_4.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_XCeed_PE2_MY27_4Q2026_4.pdf","image":"/photos/98.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_XCeed_PE2_MY27_4Q2026_4.pdf","modelYear":2027},[{"engine":"1,0 T-GDi","price":"24590 €","power":"84 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"1,6 T-GDi","price":"27490 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi","price":"33890 €","power":"132 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"Seltos","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Seltos_MY27_4Q2026_2.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Seltos_MY27_4Q2026_2.pdf","image":"/photos/99.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Seltos_MY27_4Q2026_2.pdf","modelYear":2027},[{"engine":"1,6 T-GDi","price":"31990 €","power":"132 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi","price":"29990 €","power":"132 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5}]],
+[{"brand":"Kia","model":"Seltos","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_Seltos_HEV_MY27_4Q2026_2.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_Seltos_HEV_MY27_4Q2026_2.pdf","image":"/photos/100.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_Seltos_HEV_MY27_4Q2026_2.pdf","modelYear":2027},[{"engine":"1,6 GDi HEV","price":"33990 €","power":"113 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 GDi HEV","price":"37790 €","power":"131 kW","fuel":"Hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"Sportage","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Sportage_PE_ICE_MY27_4Q2026_2.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Sportage_PE_ICE_MY27_4Q2026_2.pdf","image":"/photos/101.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Sportage_PE_ICE_MY27_4Q2026_2.pdf","modelYear":2027},[{"engine":"1,6 T-GDi","price":"36090 €","power":"132 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi","price":"31390 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"1,6 T-GDi","price":"33990 €","power":"110 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 CRDi","price":"34790 €","power":"100 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Manuálna","seats":5}]],
+[{"brand":"Kia","model":"Sportage","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Sportage_PE_HEV_PHEV_MY27_4Q2026_2.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Sportage_PE_HEV_PHEV_MY27_4Q2026_2.pdf","image":"/photos/82.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_Sportage_PE_HEV_PHEV_MY27_4Q2026_2.pdf","modelYear":2027},[{"engine":"1,6 T-GDi HEV","price":"37290 €","power":"176 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi PHEV","price":"41790 €","power":"212 kW","fuel":"Plug-in hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi HEV","price":"46790 €","power":"176 kW","fuel":"Hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi PHEV","price":"52390 €","power":"212 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"Sorento","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_Sorento_ICE_MY27_4Q2026_3.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_Sorento_ICE_MY27_4Q2026_3.pdf","image":"/photos/83.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_Sorento_ICE_MY27_4Q2026_3.pdf","modelYear":2027},[{"engine":"2,2 CRDi","price":"54790 €","power":"142 kW","fuel":"Diesel","drivetrain":"4x4","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"Sorento","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_Sorento_HEV_PHEV_MY27_4Q2026_3.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_Sorento_HEV_PHEV_MY27_4Q2026_3.pdf","image":"/photos/84.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_11/Kia_Cennik_Sorento_HEV_PHEV_MY27_4Q2026_3.pdf","modelYear":2027},[{"engine":"1,6 T-GDi HEV","price":"55290 €","power":"176 kW","fuel":"Hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5},{"engine":"1,6 T-GDi PHEV","price":"62290 €","power":"212 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"EV2","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV2_MY27_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV2_MY27_4Q2026.pdf","image":"/photos/85.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV2_MY27_4Q2026.pdf","modelYear":2027},[{"engine":"Elektromotor · 42,2 kWh","price":"26600 €","power":"108 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":4},{"engine":"Elektromotor · 61 kWh","price":"33400 €","power":"99 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":4}]],
+[{"brand":"Kia","model":"EV3","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_EV3_MY27_4Q2026_2.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_EV3_MY27_4Q2026_2.pdf","image":"/photos/86.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_12/Kia_Cennik_EV3_MY27_4Q2026_2.pdf","modelYear":2027},[{"engine":"Elektromotor · 58,3 kWh","price":"40190 €","power":"150 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"Elektromotor · 81,4 kWh","price":"46290 €","power":"150 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"Elektromotor · 81,4 kWh","price":"49990 €","power":"195 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"EV4","body":"Hatchback","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV4_HB_MY26_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV4_HB_MY26_4Q2026.pdf","image":"/photos/87.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV4_HB_MY26_4Q2026.pdf","modelYear":2026},[{"engine":"Elektromotor · 81,4 kWh","price":"48590 €","power":"150 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"EV4 Fastback","body":"Sedan","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV4_FB_MY26_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV4_FB_MY26_4Q2026.pdf","image":"/photos/88.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV4_FB_MY26_4Q2026.pdf","modelYear":2026},[{"engine":"Elektromotor · 81,4 kWh","price":"52790 €","power":"150 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"EV5","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV5_MY26_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV5_MY26_4Q2026.pdf","image":"/photos/89.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV5_MY26_4Q2026.pdf","modelYear":2026},[{"engine":"Elektromotor · 81,4 kWh","price":"46990 €","power":"160 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"Elektromotor · 81,4 kWh","price":"50390 €","power":"195 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"EV6","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV6_MY27_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV6_MY27_4Q2026.pdf","image":"/photos/90.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV6_MY27_4Q2026.pdf","modelYear":2027},[{"engine":"Elektromotor · 63 kWh","price":"51990 €","power":"125 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5},{"engine":"Elektromotor","price":"55490 €","power":"168 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5},{"engine":"Elektromotor","price":"59490 €","power":"239 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"EV9","body":"SUV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV9_MY27_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV9_MY27_4Q2026.pdf","image":"/photos/91.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_EV9_MY27_4Q2026.pdf","modelYear":2027},[{"engine":"Elektromotor · 76,1 kWh","price":"63890 €","power":"160 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":7},{"engine":"Elektromotor","price":"70190 €","power":"149 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":7},{"engine":"Elektromotor","price":"75190 €","power":"283 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":7},{"engine":"Elektromotor · 99,8 kWh","price":"82490 €","power":"283 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":7}]],
+[{"brand":"Kia","model":"PV5 Passenger","body":"MPV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_PV5_passenger_5S_MY27_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_PV5_passenger_5S_MY27_4Q2026.pdf","image":"/photos/93.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_PV5_passenger_5S_MY27_4Q2026.pdf","modelYear":2027},[{"engine":"Elektromotor · 51,5 kWh","price":"38790 €","power":"89 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"Elektromotor · 71,2 kWh","price":"42790 €","power":"120 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Kia","model":"PV5 Passenger","body":"MPV","priceSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_PV5_passenger_7S_MY27_4Q2026.pdf","photoSource":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_PV5_passenger_7S_MY27_4Q2026.pdf","image":"/photos/94.webp","officialUrl":"https://www.kia.com/content/dam/kwcms/kme/sk/sk/assets/contents/utility/cennik_2026/_10/v2/Kia_Cennik_PV5_passenger_7S_MY27_4Q2026.pdf","modelYear":2027},[{"engine":"Elektromotor · 51,5 kWh","price":"40690 €","power":"89 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":7},{"engine":"Elektromotor · 71,2 kWh","price":"44690 €","power":"120 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":7}]],
+[{"brand":"Toyota","model":"Aygo X","body":"SUV","priceSource":"https://pdf.sites.toyota.sk/cennik_nove_aygo_x_hybrid.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_nove_aygo_x_hybrid.pdf","image":"/photos/129.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_nove_aygo_x_hybrid.pdf"},[{"engine":"1.5 Hybrid","price":"18190 €","power":"85 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":4}]],
+[{"brand":"Toyota","model":"C-HR","body":"SUV","priceSource":"https://pdf.sites.toyota.sk/cennik_nova_toyota_chr_2027.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_nova_toyota_chr_2027.pdf","image":"/photos/130.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_nova_toyota_chr_2027.pdf","modelYear":2027},[{"engine":"1.8 Hybrid","price":"30790 €","power":"103 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5}]],
+[{"brand":"Toyota","model":"Corolla Cross","body":"SUV","priceSource":"https://pdf.sites.toyota.sk/cennik_nova_corolla_cross.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_nova_corolla_cross.pdf","image":"/photos/138.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_nova_corolla_cross.pdf"},[{"engine":"1.8 Hybrid","price":"33890 €","power":"103 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5},{"engine":"2.0 Hybrid","price":"35790 €","power":"131 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5},{"engine":"2.0 Hybrid","price":"40390 €","power":"131 kW","fuel":"Hybrid","drivetrain":"4x4","transmission":"Automatická e-CVT","seats":5}]],
+[{"brand":"Toyota","model":"C-HR+","body":"SUV","priceSource":"https://pdf.sites.toyota.sk/cennik_nova_toyota_chr_plus.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_nova_toyota_chr_plus.pdf","image":"/photos/139.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_nova_toyota_chr_plus.pdf"},[{"engine":"Elektromotor · 57,7 kWh","price":"39990 €","power":"123 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"rangeKm":458,"consumptionWltp":"13,4 kWh/100 km","lengthMm":4530},{"engine":"Elektromotor · 77 kWh","price":"43990 €","power":"165 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"rangeKm":607,"consumptionWltp":"13,4 – 14,6 kWh/100 km","lengthMm":4530},{"engine":"Elektromotory · 77 kWh","price":"50690 €","power":"252 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"rangeKm":507,"consumptionWltp":"15,5 – 15,7 kWh/100 km","lengthMm":4530}]],
+[{"brand":"Toyota","model":"bZ4X Touring","body":"SUV","priceSource":"https://pdf.sites.toyota.sk/cennik_toyota_bZ4X_Touring.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_toyota_bZ4X_Touring.pdf","image":"/photos/140.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_toyota_bZ4X_Touring.pdf"},[{"engine":"Elektromotor · 74,7 kWh","price":"49990 €","power":"165 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"rangeKm":591,"consumptionWltp":"14,0 kWh/100 km","lengthMm":4830},{"engine":"Elektromotory · 74,7 kWh","price":"52390 €","power":"280 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"rangeKm":528,"consumptionWltp":"15,3 – 16,6 kWh/100 km","lengthMm":4830}]],
+[{"brand":"Toyota","model":"Urban Cruiser","body":"SUV","priceSource":"https://pdf.sites.toyota.sk/cennik_urban_cruiser.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_urban_cruiser.pdf","image":"/photos/141.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_urban_cruiser.pdf"},[{"engine":"Elektromotor · 49 kWh","price":"34990 €","power":"106 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"rangeKm":344,"consumptionWltp":"14,9 kWh/100 km"},{"engine":"Elektromotor · 61 kWh","price":"37490 €","power":"128 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5,"rangeKm":426,"consumptionWltp":"15,1 kWh/100 km"},{"engine":"Elektromotory · 61 kWh","price":"38990 €","power":"135 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"rangeKm":395,"consumptionWltp":"16,6 kWh/100 km"}]],
+[{"brand":"Toyota","model":"Camry","body":"Sedan","priceSource":"https://pdf.sites.toyota.sk/cennik_camry.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_camry.pdf","image":"/photos/142.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_camry.pdf"},[{"engine":"2.5 Hybrid","price":"44490 €","power":"169 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5,"sprint":7.2,"maxKmh":180}]],
+[{"brand":"Toyota","model":"Prius","body":"Liftback","priceSource":"https://pdf.sites.toyota.sk/cennik_prius_plug_in_2027.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_prius_plug_in_2027.pdf","image":"/photos/131.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_prius_plug_in_2027.pdf","modelYear":2027},[{"engine":"2.0 Plug-in Hybrid","price":"38990 €","power":"164 kW","fuel":"Plug-in hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5,"trunkLiters":284}]],
+[{"brand":"Toyota","model":"Yaris Cross","body":"SUV","priceSource":"https://pdf.sites.toyota.sk/cennik_novy_yaris_cross_mc26.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_novy_yaris_cross_mc26.pdf","image":"/photos/132.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_novy_yaris_cross_mc26.pdf"},[{"engine":"1.5 Hybrid","price":"24490 €","power":"85 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5},{"engine":"1.5 Hybrid","price":"26190 €","power":"97 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5},{"engine":"1.5 Hybrid","price":"28390 €","power":"97 kW","fuel":"Hybrid","drivetrain":"4x4","transmission":"Automatická e-CVT","seats":5}]],
+[{"brand":"Toyota","model":"RAV4","body":"SUV","priceSource":"https://pdf.sites.toyota.sk/cennik_nova_rav4_my26.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_nova_rav4_my26.pdf","image":"/photos/133.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_nova_rav4_my26.pdf"},[{"engine":"2.5 Hybrid","price":"43990 €","power":"136 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5,"lengthMm":4600},{"engine":"2.5 Hybrid","price":"46390 €","power":"143 kW","fuel":"Hybrid","drivetrain":"4x4","transmission":"Automatická e-CVT","seats":5,"lengthMm":4600}]],
+[{"brand":"Toyota","model":"Corolla Hatchback","body":"Hatchback","priceSource":"https://pdf.sites.toyota.sk/cennik_corolla_HB_MY27.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_corolla_HB_MY27.pdf","image":"/photos/134.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_corolla_HB_MY27.pdf","modelYear":2027},[{"engine":"1.8 Hybrid","price":"27190 €","power":"103 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5},{"engine":"2.0 Hybrid","price":"32390 €","power":"131 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5}]],
+[{"brand":"Toyota","model":"Corolla Sedan","body":"Sedan","priceSource":"https://pdf.sites.toyota.sk/cennik_corolla_SD_2026_2027.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_corolla_SD_2026_2027.pdf","image":"/photos/135.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_corolla_SD_2026_2027.pdf"},[{"engine":"1.8 Hybrid","price":"25990 €","power":"103 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5}]],
+[{"brand":"Toyota","model":"Yaris","body":"Hatchback","priceSource":"https://pdf.sites.toyota.sk/cennik_yaris_2026.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_yaris_2026.pdf","image":"/photos/136.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_yaris_2026.pdf"},[{"engine":"1.5 Hybrid","price":"20790 €","power":"85 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5}]],
+[{"brand":"Toyota","model":"Corolla Touring Sports","body":"Kombi","priceSource":"https://pdf.sites.toyota.sk/cennik_corolla_TS_kombi_2027.pdf","photoSource":"https://pdf.sites.toyota.sk/cennik_corolla_TS_kombi_2027.pdf","image":"/photos/137.webp","officialUrl":"https://pdf.sites.toyota.sk/cennik_corolla_TS_kombi_2027.pdf","modelYear":2027},[{"engine":"1.8 Hybrid","price":"27690 €","power":"103 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5},{"engine":"2.0 Hybrid","price":"31490 €","power":"131 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická e-CVT","seats":5}]],
+[{"brand":"Dacia","model":"Striker","body":"Kombi","priceSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/striker-cennik.pdf.asset.pdf/1797929983349.pdf","photoSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/striker-cennik.pdf.asset.pdf/1797929983349.pdf","image":"/photos/36.webp","officialUrl":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/striker-cennik.pdf.asset.pdf/1797929983349.pdf"},[{"engine":"mild hybrid-G 140","price":"21000 €","power":"103 kW","fuel":"LPG","drivetrain":"FWD","transmission":"Manuálna","seats":5}]],
+[{"brand":"Dacia","model":"Bigster","body":"SUV","priceSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/bigster-cennik.pdf.asset.pdf/1797930005373.pdf","photoSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/bigster-cennik.pdf.asset.pdf/1797930005373.pdf","image":"/photos/37.webp","officialUrl":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/bigster-cennik.pdf.asset.pdf/1797930005373.pdf"},[{"engine":"mild hybrid-G 140","price":"22290 €","power":"103 kW","fuel":"LPG","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"hybrid 155","price":"27890 €","power":"116 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Dacia","model":"Duster","body":"SUV","priceSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/duster-cennik.pdf.asset.pdf/1797930021917.pdf","photoSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/duster-cennik.pdf.asset.pdf/1797930021917.pdf","image":"/photos/38.webp","officialUrl":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/duster-cennik.pdf.asset.pdf/1797930021917.pdf"},[{"engine":"Eco-G 120","price":"18490 €","power":"90 kW","fuel":"LPG","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"hybrid 155","price":"26290 €","power":"116 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"hybrid 150 4×4","price":"25890 €","power":"113 kW","fuel":"Hybrid","drivetrain":"4x4","transmission":"Automatická","seats":5}]],
+[{"brand":"Dacia","model":"Jogger","body":"MPV","priceSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/jogger-cennik.pdf.asset.pdf/1796815993155.pdf","photoSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/jogger-cennik.pdf.asset.pdf/1796815993155.pdf","image":"/photos/39.webp","officialUrl":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/jogger-cennik.pdf.asset.pdf/1796815993155.pdf"},[{"engine":"Eco-G 120","price":"16690 €","power":"90 kW","fuel":"LPG","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"Eco-G 120","price":"19490 €","power":"90 kW","fuel":"LPG","drivetrain":"FWD","transmission":"Manuálna","seats":7},{"engine":"Eco-G 120 auto","price":"22490 €","power":"90 kW","fuel":"LPG","drivetrain":"FWD","transmission":"Automatická","seats":7}]],
+[{"brand":"Dacia","model":"Sandero Stepway","body":"Hatchback","priceSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/sandero-stepway-cennik.pdf.asset.pdf/1797930053119.pdf","photoSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/sandero-stepway-cennik.pdf.asset.pdf/1797930053119.pdf","image":"/photos/40.webp","officialUrl":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/sandero-stepway-cennik.pdf.asset.pdf/1797930053119.pdf"},[{"engine":"TCe 110","price":"15390 €","power":"81 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5}]],
+[{"brand":"Dacia","model":"Sandero","body":"Hatchback","priceSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/sandero-cennik.pdf.asset.pdf/1797930038304.pdf","photoSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/sandero-cennik.pdf.asset.pdf/1797930038304.pdf","image":"/photos/41.webp","officialUrl":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/sandero-cennik.pdf.asset.pdf/1797930038304.pdf"},[{"engine":"TCe 100","price":"13690 €","power":"74 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"Eco-G 120 auto","price":"16490 €","power":"90 kW","fuel":"LPG","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Dacia","model":"Spring","body":"Hatchback","priceSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/spring-cennik.pdf.asset.pdf/1795608416757.pdf","photoSource":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/spring-cennik.pdf.asset.pdf/1795608416757.pdf","image":"/photos/42.webp","officialUrl":"https://cdn.group.renault.com/dac/sk/pdf/pricelists/spring-cennik.pdf.asset.pdf/1795608416757.pdf"},[{"engine":"Electric 70","price":"16900 €","power":"52 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":4}]],
+[{"brand":"Renault","model":"Clio","body":"Hatchback","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/clio-cennik.pdf.asset.pdf/1797843908438.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/clio-cennik.pdf.asset.pdf/1797843908438.pdf","image":"/photos/102.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/clio-cennik.pdf.asset.pdf/1797843908438.pdf"},[{"engine":"TCe 115","price":"18050 €","power":"84 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"TCe 115 EDC","price":"22150 €","power":"84 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"full hybrid E-Tech 160","price":"25150 €","power":"116 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Renault","model":"Captur","body":"SUV","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/captur-cennik.pdf.asset.pdf/1793606130110.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/captur-cennik.pdf.asset.pdf/1793606130110.pdf","image":"/photos/103.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/captur-cennik.pdf.asset.pdf/1793606130110.pdf"},[{"engine":"TCe 115","price":"21100 €","power":"84 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5}]],
+[{"brand":"Renault","model":"Symbioz","body":"SUV","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/symbioz-cennik.pdf.asset.pdf/1793606162616.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/symbioz-cennik.pdf.asset.pdf/1793606162616.pdf","image":"/photos/107.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/symbioz-cennik.pdf.asset.pdf/1793606162616.pdf"},[{"engine":"Eco-G 120","price":"24450 €","power":"90 kW","fuel":"LPG","drivetrain":"FWD","transmission":"Manuálna","seats":5}]],
+[{"brand":"Renault","model":"Arkana","body":"SUV","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/arkana-cennik.pdf.asset.pdf/1793622733568.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/arkana-cennik.pdf.asset.pdf/1793622733568.pdf","image":"/photos/108.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/arkana-cennik.pdf.asset.pdf/1793622733568.pdf"},[{"engine":"full hybrid E-Tech 145","price":"29150 €","power":"105 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Renault","model":"Austral","body":"SUV","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/austral-cennik.pdf.asset.pdf/1796131532085.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/austral-cennik.pdf.asset.pdf/1796131532085.pdf","image":"/photos/109.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/austral-cennik.pdf.asset.pdf/1796131532085.pdf"},[{"engine":"mild hybrid 150 auto","price":"32000 €","power":"109 kW","fuel":"Hybrid","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Renault","model":"Kangoo","body":"MPV","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/kangoo-cennik.pdf.asset.pdf/1795609138203.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/kangoo-cennik.pdf.asset.pdf/1795609138203.pdf","image":"/photos/110.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/kangoo-cennik.pdf.asset.pdf/1795609138203.pdf"},[{"engine":"Blue dCi 95","price":"27320 €","power":"70 kW","fuel":"Diesel","drivetrain":"FWD","transmission":"Manuálna","seats":5},{"engine":"TCe 130","price":"28520 €","power":"96 kW","fuel":"Benzín","drivetrain":"FWD","transmission":"Manuálna","seats":5}]],
+[{"brand":"Renault","model":"Twingo E-Tech","body":"Hatchback","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/twingo-e-tech-elektricky-cennik.pdf.asset.pdf/1796285245170.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/twingo-e-tech-elektricky-cennik.pdf.asset.pdf/1796285245170.pdf","image":"/photos/111.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/twingo-e-tech-elektricky-cennik.pdf.asset.pdf/1796285245170.pdf"},[{"engine":"Urban Range","price":"19900 €","power":"60 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":4}]],
+[{"brand":"Renault","model":"5 E-Tech","body":"Hatchback","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/renault-5-e-tech-elektricky-cennik.pdf.asset.pdf/1794298946249.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/renault-5-e-tech-elektricky-cennik.pdf.asset.pdf/1794298946249.pdf","image":"/photos/112.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/renault-5-e-tech-elektricky-cennik.pdf.asset.pdf/1794298946249.pdf"},[{"engine":"Urban Range","price":"27900 €","power":"90 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"Comfort Range","price":"32900 €","power":"110 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Renault","model":"4 E-Tech","body":"SUV","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/renault-4-e-tech-elektricky-cennik.pdf.asset.pdf/1795679657717.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/renault-4-e-tech-elektricky-cennik.pdf.asset.pdf/1795679657717.pdf","image":"/photos/104.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/renault-4-e-tech-elektricky-cennik.pdf.asset.pdf/1795679657717.pdf"},[{"engine":"Urban Range","price":"30000 €","power":"90 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5},{"engine":"Comfort Range","price":"35000 €","power":"110 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Renault","model":"Megane E-Tech","body":"Hatchback","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/megane-e-tech-elektricky-cennik.pdf.asset.pdf/1795609199840.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/megane-e-tech-elektricky-cennik.pdf.asset.pdf/1795609199840.pdf","image":"/photos/105.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/megane-e-tech-elektricky-cennik.pdf.asset.pdf/1795609199840.pdf"},[{"engine":"EV60 Comfort Range","price":"39400 €","power":"160 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Renault","model":"Scenic E-Tech","body":"SUV","priceSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/scenic-e-tech-elektricky-cennik.pdf.asset.pdf/1793606173053.pdf","photoSource":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/scenic-e-tech-elektricky-cennik.pdf.asset.pdf/1793606173053.pdf","image":"/photos/106.webp","officialUrl":"https://cdn.group.renault.com/ren/sk/pdf/pricelists/scenic-e-tech-elektricky-cennik.pdf.asset.pdf/1793606173053.pdf"},[{"engine":"EV89 Long Range","price":"47200 €","power":"160 kW","fuel":"Elektrické","drivetrain":"FWD","transmission":"Automatická","seats":5}]],
+[{"brand":"Volvo","model":"ES90","body":"Sedan","priceSource":"https://www.volvocars.com/sk/cars/es90-electric/specifications/","photoSource":"https://www.volvocars.com/nl-be/promotions/es90/","image":"/photos/143.webp","officialUrl":"https://www.volvocars.com/sk/cars/es90-electric/specifications/"},[{"engine":"Single Motor Extended Range","price":"67140 €","power":"245 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"rangeKm":664,"consumptionWltp":"15,6 kWh/100 km","maxKmh":180,"torqueNm":480,"sprint":6.6,"weightKg":2410,"towKg":1600},{"engine":"Twin Motor","price":"81900 €","power":"335 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"rangeKm":702,"consumptionWltp":"16,7 kWh/100 km","maxKmh":180,"torqueNm":670,"sprint":5.4,"weightKg":2610,"towKg":2000},{"engine":"Twin Motor Performance","price":"86480 €","power":"500 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"rangeKm":702,"consumptionWltp":"16,7 kWh/100 km","maxKmh":180,"torqueNm":870,"sprint":4,"weightKg":2610,"towKg":2000}]],
+[{"brand":"Porsche","model":"911","body":"Kupé","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/48.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","modelYear":2027},[{"engine":"911 Carrera","price":"148541 €","power":"290 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":394,"sprint":4.1,"maxKmh":294},{"engine":"911 Carrera T","price":"159906 €","power":"290 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Manuálna","seats":4,"ps":394,"sprint":4.5,"maxKmh":295},{"engine":"911 Carrera S","price":"168670 €","power":"353 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":480,"sprint":3.5,"maxKmh":308},{"engine":"911 Carrera 4S","price":"177437 €","power":"353 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":480,"sprint":3.5,"maxKmh":308},{"engine":"911 Carrera GTS","price":"191074 €","power":"398 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":541,"sprint":3.0,"maxKmh":312},{"engine":"911 Carrera 4 GTS","price":"199948 €","power":"398 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":541,"sprint":3.0,"maxKmh":312}]],
+[{"brand":"Porsche","model":"911","body":"Kabriolet","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/49.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","modelYear":2027},[{"engine":"911 Carrera Cabriolet","price":"163910 €","power":"290 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":394,"sprint":4.3,"maxKmh":291},{"engine":"911 Carrera T Cabriolet","price":"175274 €","power":"290 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Manuálna","seats":4,"ps":394,"sprint":4.7,"maxKmh":293},{"engine":"911 Carrera S Cabriolet","price":"184038 €","power":"353 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":480,"sprint":3.7,"maxKmh":308},{"engine":"911 Carrera 4S Cabriolet","price":"192805 €","power":"353 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":480,"sprint":3.7,"maxKmh":308},{"engine":"911 Carrera GTS Cabriolet","price":"206442 €","power":"398 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":541,"sprint":3.1,"maxKmh":312},{"engine":"911 Carrera 4 GTS Cabriolet","price":"215316 €","power":"398 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":541,"sprint":3.1,"maxKmh":312}]],
+[{"brand":"Porsche","model":"911","body":"Kabriolet","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/49.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","modelYear":2026},[{"engine":"911 Spirit 70","price":"273804 €","power":"398 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":541,"sprint":3.1,"maxKmh":312}]],
+[{"brand":"Porsche","model":"Taycan","body":"Sedan","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/50.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","modelYear":2027},[{"engine":"Taycan","price":"110236 €","power":"300 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":408,"sprint":4.8,"maxKmh":230},{"engine":"Taycan 4","price":"115322 €","power":"300 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":408,"sprint":4.6,"maxKmh":230},{"engine":"Taycan Black Edition","price":"128178 €","power":"320 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":435,"sprint":4.8,"maxKmh":230},{"engine":"Taycan 4 Black Edition","price":"133272 €","power":"320 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":435,"sprint":4.6,"maxKmh":230}]],
+[{"brand":"Porsche","model":"Taycan","body":"Sedan","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/50.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","priceNote":"Maximálny výkon s funkciou Launch Control.","modelYear":2027},[{"engine":"Taycan 4S","price":"131235 €","power":"400 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":544,"sprint":3.7,"maxKmh":250},{"engine":"Taycan 4S Black Edition","price":"147262 €","power":"440 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":598,"sprint":3.7,"maxKmh":250},{"engine":"Taycan GTS","price":"160242 €","power":"515 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":700,"sprint":3.3,"maxKmh":250},{"engine":"Taycan Turbo","price":"190982 €","power":"650 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":884,"sprint":2.7,"maxKmh":260},{"engine":"Taycan Turbo S","price":"227567 €","power":"700 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":952,"sprint":2.4,"maxKmh":260},{"engine":"Taycan Turbo GT","price":"260147 €","power":"760 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":1034,"sprint":2.3,"maxKmh":290},{"engine":"Taycan Turbo GT with Weissach Package","price":"260147 €","power":"760 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":1034,"sprint":2.2,"maxKmh":305}]],
+[{"brand":"Porsche","model":"Taycan","body":"Kombi","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/52.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","modelYear":2027},[{"engine":"Taycan Sport Turismo","price":"111209 €","power":"300 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":408,"sprint":4.8,"maxKmh":230},{"engine":"Taycan Sport Turismo Black Edition","price":"129154 €","power":"320 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":435,"sprint":4.8,"maxKmh":230}]],
+[{"brand":"Porsche","model":"Taycan","body":"Kombi","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/52.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","priceNote":"Maximálny výkon s funkciou Launch Control.","modelYear":2027},[{"engine":"Taycan 4S Sport Turismo","price":"132208 €","power":"400 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":544,"sprint":3.7,"maxKmh":250},{"engine":"Taycan 4S Sport Turismo Black Edition","price":"148237 €","power":"440 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":598,"sprint":3.7,"maxKmh":250},{"engine":"Taycan GTS Sport Turismo","price":"161216 €","power":"515 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":700,"sprint":3.3,"maxKmh":250},{"engine":"Taycan Turbo Sport Turismo","price":"192065 €","power":"650 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":884,"sprint":2.7,"maxKmh":260},{"engine":"Taycan Turbo S Sport Turismo","price":"228541 €","power":"700 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":952,"sprint":2.4,"maxKmh":260}]],
+[{"brand":"Porsche","model":"Taycan","body":"Kombi","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/53.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","modelYear":2027},[{"engine":"Taycan 4 Cross Turismo","price":"122792 €","power":"320 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":435,"sprint":4.7,"maxKmh":220}]],
+[{"brand":"Porsche","model":"Taycan","body":"Kombi","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/53.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","priceNote":"Maximálny výkon s funkciou Launch Control.","modelYear":2027},[{"engine":"Taycan 4S Cross Turismo","price":"137188 €","power":"440 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":598,"sprint":3.8,"maxKmh":240},{"engine":"Taycan Turbo Cross Turismo","price":"192497 €","power":"650 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":884,"sprint":2.8,"maxKmh":250},{"engine":"Taycan Turbo S Cross Turismo","price":"229084 €","power":"700 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":952,"sprint":2.5,"maxKmh":250}]],
+[{"brand":"Porsche","model":"Panamera","body":"Sedan","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/54.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","modelYear":2027},[{"engine":"Panamera","price":"127915 €","power":"260 kW","fuel":"Benzín","drivetrain":"RWD","transmission":"Automatická","seats":4,"ps":353,"sprint":5.3,"maxKmh":272},{"engine":"Panamera 4","price":"132373 €","power":"260 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":353,"sprint":5.0,"maxKmh":270},{"engine":"Panamera 4 E-Hybrid","price":"143211 €","power":"346 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":470,"sprint":4.1,"maxKmh":280},{"engine":"Panamera 4S E-Hybrid","price":"159224 €","power":"400 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":544,"sprint":3.7,"maxKmh":290},{"engine":"Panamera GTS","price":"188389 €","power":"368 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":500,"sprint":3.8,"maxKmh":302},{"engine":"Panamera Turbo E-Hybrid","price":"225442 €","power":"500 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":680,"sprint":3.2,"maxKmh":315},{"engine":"Panamera Turbo S E-Hybrid","price":"260396 €","power":"575 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":782,"sprint":2.9,"maxKmh":325}]],
+[{"brand":"Porsche","model":"Macan","body":"SUV","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/55.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","priceNote":"Maximálny výkon s funkciou Launch Control.","modelYear":2027},[{"engine":"Macan","price":"88437 €","power":"265 kW","fuel":"Elektrické","drivetrain":"RWD","transmission":"Automatická","seats":5,"ps":360,"sprint":5.7,"maxKmh":220},{"engine":"Macan 4","price":"92115 €","power":"300 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":408,"sprint":5.2,"maxKmh":220},{"engine":"Macan 4S","price":"99254 €","power":"380 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":516,"sprint":4.1,"maxKmh":240},{"engine":"Macan GTS","price":"114253 €","power":"420 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":571,"sprint":3.8,"maxKmh":250},{"engine":"Macan Turbo","price":"126873 €","power":"470 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":639,"sprint":3.3,"maxKmh":260}]],
+[{"brand":"Porsche","model":"Cayenne","body":"SUV","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/56.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","priceNote":"Maximálny výkon s funkciou Launch Control.","modelYear":2027},[{"engine":"Cayenne Electric","price":"113052 €","power":"325 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":442,"sprint":4.8,"maxKmh":230},{"engine":"Cayenne S Electric","price":"135999 €","power":"490 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":666,"sprint":3.8,"maxKmh":250},{"engine":"Cayenne Turbo Electric","price":"178320 €","power":"850 kW","fuel":"Elektrické","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":1156,"sprint":2.5,"maxKmh":260}]],
+[{"brand":"Porsche","model":"Cayenne","body":"SUV","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/57.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","modelYear":2027},[{"engine":"Cayenne","price":"110552 €","power":"260 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":353,"sprint":6.0,"maxKmh":248},{"engine":"Cayenne Black Edition","price":"125064 €","power":"260 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":353,"sprint":6.0,"maxKmh":248},{"engine":"Cayenne E-Hybrid","price":"126135 €","power":"346 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":470,"sprint":4.9,"maxKmh":254},{"engine":"Cayenne S","price":"132197 €","power":"349 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":474,"sprint":5.0,"maxKmh":273},{"engine":"Cayenne S E-Hybrid","price":"137616 €","power":"382 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":519,"sprint":4.7,"maxKmh":263},{"engine":"Cayenne E-Hybrid Black Edition","price":"140010 €","power":"346 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":470,"sprint":4.9,"maxKmh":254},{"engine":"Cayenne S E-Hybrid Black Edition","price":"151387 €","power":"382 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":519,"sprint":4.7,"maxKmh":263},{"engine":"Cayenne GTS","price":"156426 €","power":"368 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":5,"ps":500,"sprint":4.7,"maxKmh":275},{"engine":"Cayenne Turbo E-Hybrid","price":"204543 €","power":"544 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":739,"sprint":3.7,"maxKmh":295}]],
+[{"brand":"Porsche","model":"Cayenne","body":"SUV","priceSource":"https://www.porsche.com/sk-SK/models/","photoSource":"https://www.porsche.com/sk-SK/models/","image":"/photos/58.webp","officialUrl":"https://www.porsche.com/sk-SK/models/","modelYear":2027},[{"engine":"Cayenne Coupé","price":"114551 €","power":"260 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":353,"sprint":5.7,"maxKmh":248},{"engine":"Cayenne Coupé Black Edition","price":"127235 €","power":"260 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":353,"sprint":5.7,"maxKmh":248},{"engine":"Cayenne E-Hybrid Coupé","price":"129052 €","power":"346 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":470,"sprint":4.9,"maxKmh":254},{"engine":"Cayenne S Coupé","price":"137600 €","power":"349 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":474,"sprint":4.7,"maxKmh":273},{"engine":"Cayenne S E-Hybrid Coupé","price":"141835 €","power":"382 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":519,"sprint":4.7,"maxKmh":263},{"engine":"Cayenne E-Hybrid Coupé Black Edition","price":"141742 €","power":"346 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":470,"sprint":4.9,"maxKmh":254},{"engine":"Cayenne S E-Hybrid Coupé Black Edition","price":"153452 €","power":"382 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":519,"sprint":4.7,"maxKmh":263},{"engine":"Cayenne GTS Coupé","price":"159991 €","power":"368 kW","fuel":"Benzín","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":500,"sprint":4.4,"maxKmh":275},{"engine":"Cayenne Turbo E-Hybrid Coupé","price":"208437 €","power":"544 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":739,"sprint":3.7,"maxKmh":295},{"engine":"Cayenne Turbo E-Hybrid Coupé with GT Package","price":"236893 €","power":"544 kW","fuel":"Plug-in hybrid","drivetrain":"4x4","transmission":"Automatická","seats":4,"ps":739,"sprint":3.6,"maxKmh":305}]]
+];
+
+// Local and supplier inventories share one set of numeric filters.
+// A snapshot is evidence of a list price, never of today's availability.
+const SNAPSHOT_DATE="2026-12-27";
+// Merge complementary records only with identical model, body, engine,
+// fuel, price, output, drive, seating and transmission. Never mix trims.
+function bundledInventory(){
+  const pairs=new Map();
+  const cars=vehicleGroups.flatMap(([shared,variants])=>variants.map(v=>({...shared,...v})));
+  for(const c of [...cars,...localRows,...pickups]){
+    const transmission=/manu/i.test(c.transmission)?"manual":/auto|DSG| AT/i.test(c.transmission)?"auto":c.transmission;
+    const id=JSON.stringify([c.brand,c.model,c.body,c.engine,c.price,c.fuel,c.power,c.seats,c.drivetrain,transmission]);
+    const old=pairs.get(id);
+    if(old&&old.trim&&c.trim&&old.trim!==c.trim)throw Error("conflicting trims in inventory");
+    // Discard empty attributes from older secondary metadata.
+    const extra=Object.fromEntries(Object.entries(c).filter(([,v])=>v!=null));
+    pairs.set(id,{...old,...extra,priceSource:old?.priceSource||c.priceSource,name:c.brand+" "+c.model,asOf:SNAPSHOT_DATE});
   }
- }
- return {cars,sources,outcome:"catalogue",snapshot:"2026-12-27",exactCount:cars.filter(c=>!c.difference).length};
+  return [...pairs.values()];
 }
+const BUNDLED=bundledInventory();
+const premiumMakes=new Set("audi|bmw|mercedes benz|porsche|volvo|jaguar|land rover|lexus|alfa romeo|genesis|mini|polestar|maserati|bentley|rolls royce|ferrari|lamborghini|aston martin|lotus|ds automobiles|mclaren|cadillac|infiniti".split("|"));
+const origins={
+  nemeck:"audi|bmw|mercedes benz|volkswagen|opel|porsche|smart",
+  japonsk:"toyota|lexus|infiniti|mazda|mitsubishi|nissan|honda|subaru|suzuki|isuzu",
+  korejsk:"kia|hyundai|genesis|kgm",cesk:"skoda",americk:"ford|tesla|jeep|cadillac|chevrolet|dodge|gmc|ram",
+  francuzsk:"peugeot|renault|citroen|ds automobiles|alpine",taliansk:"alfa romeo|fiat|abarth|ferrari|maserati|lancia|lamborghini",
+  svedsk:"volvo|polestar",cinsk:"byd|xpeng|leapmotor|chery|dongfeng|omoda|jaecoo|nio|zeekr",
+  rusk:"lada|uaz|gaz",indick:"tata|mahindra|maruti suzuki",malajzijsk:"proton|perodua",spanielsk:"seat|cupra",
+  britsk:"mini|bentley|land rover|jaguar|lotus|mclaren|aston martin|rolls royce",rumunsk:"dacia"
+};
+const foldQuery=s=>normalized(String(s||"").replace(/4\s*[x×]\s*([24])/gi,"4x$1"))
+  .replace(/\b(?:pick ?up|pik ?ap)(?:y|ov|om|u|och|mi)?\b/g,"pickup")
+  .replace(/\b(?:crossover|teren(ny|ne))\b/g,"suv").replace(/\b(?:limuzina|limuzinu|sedany|sedanom)\b/g,"sedan")
+  .replace(/\b(?:estate|station wagon|combi)\b/g,"kombi").replace(/\bcoupe\b/g,"kupe")
+  .replace(/\bvolkswagen\b/g,"vw").replace(/\bmercedes benz\b/g,"mercedes")
+  .replace(/\bpredn\w* (?:pohon\w*|nahon\w*)\b|\bpohon\w* prednych kolies\b/g,"fwd")
+  .replace(/\bzadn\w* (?:pohon\w*|nahon\w*)\b|\bpohon\w* zadnych kolies\b/g,"rwd")
+  .replace(/\b(?:pohon\w* (?:vsetkych|styroch) kolies|stvorkolk\w*|xdrive|quattro|4matic|4motion)\b/g,"awd")
+  .replace(/\b(?:elektrin\w*|elektromobil\w*|elektrick\w*|elektro|bev|ev)\b/g,"elektromobil")
+  .replace(/\b(?:diesel\w*|naft\w*)\b/g,"diesel").replace(/\bbenzin\w*\b/g,"benzin")
+  .replace(/\b(?:plug ?in hybrid\w*|phev)\b/g,"phev").replace(/\b(?:hybrid\w*|hev)\b/g,"hybrid")
+  .replace(/\b(?:automat\w*|dsg)\b/g,"automat").replace(/\bmanual\w*\b/g,"manual");
+const canonBrand=s=>brandKey(canonicalizeBrand(s));
+const wordIn=(s,w)=>!!w&&(" "+s+" ").includes(" "+w+" ");
+const without=(s,w)=>(" "+s+" ").split(" "+w+" ").join(" ").trim().replace(/\s+/g," ");
+const negated=(s,w)=>/(?:^| )(?:bez|nie|okrem|nechcem|vylucit|ziadn\w*|ani)(?: znack\w*| model\w*)? $/.test((" "+s+" ").split(" "+w+" ")[0]+" ");
+const bodyVocabulary={suv:"SUV",kombi:"Kombi",sedan:"Sedan",hatchback:"Hatchback",mpv:"MPV",pickup:"Pickup",liftback:"Liftback",kupe:"Kupé",kabriolet:"Kabriolet",cabrio:"Kabriolet",kabrio:"Kabriolet",roadster:"Kabriolet",convertible:"Kabriolet",cabriolet:"Kabriolet"};
+const fuelVocabulary={benzin:"Benzín",diesel:"Diesel",elektromobil:"Elektrické",hybrid:"Hybrid",phev:"Plug-in hybrid",lpg:"LPG"};
+const driveVocabulary={awd:"4x4","4x4":"4x4","4wd":"4x4",fwd:"FWD",rwd:"RWD","4x2":"4x2"};
+function deriveLimits(input,explicit){
+ const f=input.filters;
+ const q=foldQuery(input.naturalLanguage)
+   .replace(/\b(bez|nie|okrem|nechcem) (diesel|benzin|hybrid|phev|elektromobil|lpg|suv|kombi|sedan|kabriolet|awd|fwd|rwd|4x4) (?:a|alebo) (?=diesel|benzin|hybrid|phev|elektromobil|lpg|suv|kombi|sedan|kabriolet|awd|fwd|rwd|4x4)/g,"$1 $2 ani ");
+ const n=input.naturalLanguage.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
+ for(const [field,excluded,dict] of [["body","excludedBodies",bodyVocabulary],["fuel","excludedFuels",fuelVocabulary],["drive","excludedDrives",driveVocabulary]]){
+   if(explicit[field])continue;
+   const wanted=new Set(),avoid=new Set(f[excluded]||[]);
+   for(const [key,value] of Object.entries(dict)){
+     if(!wordIn(q,key))continue;
+     if(negated(q,key)){if(field!=="drive"||![...avoid].some(x=>drivetrainMatches(x,value)))avoid.add(value)}else wanted.add(value);
+   }
+   if(avoid.size){
+     f[excluded]=[...avoid];
+     if(!wanted.size)delete f[field];
+   }
+   if(wanted.size===1)f[field]=[...wanted][0];
+   if(wanted.size>1){delete f[field];f[field+"Options"]=[...wanted]}
+ }
+ if(!explicit.transmission && !f.transmission && wordIn(q,"automat")!==wordIn(q,"manual"))
+   f.transmission=wordIn(q,"automat")?"Automat":"Manuál";
+ if(explicit.body&&Object.hasOwn(bodyVocabulary,foldQuery(explicit.body)))f.body=bodyVocabulary[foldQuery(explicit.body)];
+ if(explicit.fuel&&Object.hasOwn(fuelVocabulary,foldQuery(explicit.fuel)))f.fuel=fuelVocabulary[foldQuery(explicit.fuel)];
+ if(explicit.drive&&Object.hasOwn(driveVocabulary,foldQuery(explicit.drive)))f.drive=driveVocabulary[foldQuery(explicit.drive)];
+ if(!explicit.budget){
+   const thousands=n.match(/(?:^|\s)(\d{1,3}(?:[.,]\d+)?)\s*(?:k\b|tis(?:ic\w*)?\b)(?!\s*(?:km|kon\w*))/);
+   if(!f.budget&&thousands&&!/\b(?:od|nad)\s*$/.test(n.slice(0,thousands.index)))f.budget=Math.round(parseNumeric(thousands[1])*1000);
+   const max=n.match(/(?:^|\s)(<|<=|≤|pod)\s*(\d{1,3}(?:[ .]\d{3})+|\d{1,7})\s*(k\b|tis\w*|€|eur\w*)/);
+   if(max)f.budget=parseNumeric(max[2])*(/^(k|tis)/.test(max[3])?1000:1)-(["<","pod"].includes(max[1])?.01:0);
+ }
+ const engine=n.match(/\b(?:([0-9][.,]\d)\s*)?(t[ -]?gdi|tdi|tsi|tfsi|crdi|tce|dci|mpi|ecoblue|skyactiv[ -]?[gd])\b/);
+ if(engine)f.engineCode=normalized(engine[0]).replaceAll(" ","");
+ const edition=q.match(/\b(competition|gt3|gts|turbo s|jcw|rs|stepway)\b/);
+ if(edition)f.edition=edition[0];
+ const budgetFrom=n.match(/\b(?:od|nad|viac ako|aspon)\s*(\d{1,3}(?:[ .]\d{3})+|\d+(?:[.,]\d+)?)\s*(k\b|tisic\w*|eur\w*|€)/);
+ if(budgetFrom){
+   f.minBudget=parseNumeric(budgetFrom[1])*(/^(k|tis)/.test(budgetFrom[2])?1000:1)+(/^(nad|viac)/.test(budgetFrom[0])?.01:0);
+   if(!explicit.budget&&f.budget===parseNumeric(budgetFrom[1])&&!/\bdo\s*\d/.test(n))delete f.budget;
+ }
+ const interval=n.match(/\bod\s*(\d{1,3}(?:[ .]\d{3})+|\d{1,7})\s+do\s+[\d .]+\s*(tisic|k\b|eur|€)/);
+ if(interval)f.minBudget=parseNumeric(interval[1])*(/^(k|tis)/.test(interval[2])?1000:1);
+ const maxPower=n.match(/(?:\b(do|pod|az|max(?:imalne)?\.?|najviac)|([<≤]=?))\s*(\d+(?:[.,]\d+)?)\s*(kw|koni|ps|hp)\b/);
+ if(maxPower&&!/nabij\w*\s*$/.test(n.slice(0,maxPower.index))){
+   const unit=maxPower[4];
+   f.maxPower=Number(maxPower[3].replace(",","."))*(unit==="kw"?1:unit==="hp"?.745699872:.73549875)-(["pod","<"].includes(maxPower[1]||maxPower[2])?.001:0);
+   if(!explicit.power&&!/\b(?:nad|od|aspon|min\w*)\s*\d+\s*(?:kw|koni|ps|hp)\b/.test(n))delete f.power;
+ }
+ if(!explicit.power&&!f.power&&!maxPower){
+   const kw=n.match(/\b(\d{2,4}(?:[.,]\d+)?)\s*(kw|koni|ps|hp)\b/);
+   if(kw&&!/nabij\w*|\bdc\b|\bac\b/.test(n))f.power=Number(kw[1].replace(",","."))*(kw[2]=="kw"?1:kw[2]=="hp"?.745699872:.73549875);
+ }
+ if(!explicit.seats&&!f.seats){
+   const namedSeats={dvoj:2,troj:3,stvor:4,pat:5,sest:6,sedem:7,osem:8,devat:9};
+   const m=q.match(/\b(dvoj|troj|stvor|pat|sest|sedem|osem|devat)\s*miest\w*\b/);
+   if(m)f.seats=namedSeats[m[1]];
+ }
+ const minRange=n.match(/\bdojazd\w*\s*(nad|aspon|od|min\w*\.?)?\s*(\d{2,4})\s*km\b/);
+ if(minRange)f.minRange=+minRange[2]+Number(minRange[1]==="nad");
+ const tow=n.match(/\b(?:tahat|prives\w*)\s*(?:aspon|od|min\w*\.?)?\s*(\d ?\d{3})\s*kg/);
+ if(tow)f.minTow=parseNumeric(tow[1]);
+ const cyl=q.match(/\b(?:v|r)?(3|4|5|6|8|10|12)\s*valc\w*|\b[vr](6|8|10|12)\b/);
+ if(cyl){f.cylinders=Number(cyl[1]||cyl[2]);if(cyl[2])f.layout=cyl[0]}
+ if(!explicit.year){
+   const year=n.match(/\b(?:rok\w*|rocnik|od roku|my)\s*(20\d\d)\b/)||n.match(/\b(202[0-9])\b(?!\s*(?:eur|€|kg|mm|km|l|kw))/);
+   if(year)f.year=+year[1];
+ }
+ if(!explicit.trunk){
+   const boot=n.match(/(?:kuf\w*|batozinov\w* priestor\w*)\s*(?:aspon|min\w*\.?|od)?\s*(\d{2,4})\s*l/);
+   if(boot&&!f.trunk)f.trunk=Number(boot[1]);
+ }
+ if(!explicit.seats){
+   const seats=q.match(/\b(\d{1,2})\s*(?:osob\w*|miest\w*|sedad\w*|ludi|lud\w*|pasazier\w*)\b/);
+   if(seats)f.seats=+seats[1];
+   if(!f.seats&&/\b(?:rodinn\w*|pre rodinu)\b/.test(q))f.seats=5;
+ }
+ if(/\b(?:premiov\w*|premium|luxusn\w*)\b/.test(q)&&!/\b(?:nie|bez|nechcem) (?:premiov|luxusn)/.test(q))f.premium=true;
+ if(!explicit.length&&!f.length){
+   const mm=n.match(/\b(?:do|max\w*|najviac)\s*(\d ?\d{3})\s*mm\b/);
+   if(mm&&!/sirk\w*|vysk\w*|razvor\w*/.test(n.slice(Math.max(0,mm.index-15),mm.index)))f.length=parseNumeric(mm[1])/1000;
+ }
+ const countries=Object.keys(origins).filter(key=>new RegExp("\\b"+key+"\\w*\\b").test(q));
+ const include=countries.filter(c=>!new RegExp("\\b(?:bez|nie|okrem|nechcem) "+c).test(q));
+ const exclude=countries.filter(c=>!include.includes(c));
+ if(exclude.length)f.excludeMakes=exclude.flatMap(k=>origins[k].split("|"));
+ if(include.length>0&&!(include.length===1&&f.brandOrigin==="Germany")&&!explicit.brandOrigin){
+   f.originMakes=include.flatMap(k=>origins[k].split("|"));
+   delete f.brandOrigin;
+ }
+ if(explicit.brand)f.brand=canonBrand(explicit.brand);
+ if(explicit.brand&&!f.brand||explicit.model&&!modelPart(explicit.model))throw new HttpError("Skontroluj značku alebo model.",400,"INVALID_FILTERS");
+ if(explicit.model){f.model=modelPart(explicit.model);input.explicitModel=explicit.model}
+ if(explicit.body)input.forceBody=true;
+ if(f.year!=null&&(!Number.isInteger(f.year)||f.year<1900||f.year>new Date().getUTCFullYear()+1))throw new HttpError("Skontroluj modelový rok.",400,"INVALID_FILTERS");
+ if(f.seats!=null&&(!Number.isInteger(f.seats)||f.seats<1||f.seats>9)||f.minBudget>f.budget||f.power>f.maxPower)throw new HttpError("Skontroluj rozsah filtrov.",400,"INVALID_FILTERS");
+ return input;
+}
+function meetsAdditional(car,f){
+ const key=canonBrand(car.brand);
+ if(f.engineCode&&!normalized(car.engine).replaceAll(" ","").includes(f.engineCode))return false;
+ if(f.edition&&!wordIn(normalized([car.engine,car.model,car.trim].join(" ")),f.edition))return false;
+ if(f.badges&&!f.badges.some(t=>wordIn(normalized(car.engine),t)))return false;
+ if(f.premium&&!premiumMakes.has(key)||f.excludeMakes?.includes(key)||f.originMakes&&!f.originMakes.includes(key)||f.brands&&!f.brands.includes(key))return false;
+ if(f.model&&!wordIn(modelPart(car.model),f.model))return false;
+ if(f.modelNames&&!f.modelNames.includes(nameKey(car))||f.excludedModels?.includes(nameKey(car)))return false;
+ if(f.excludedFuels?.includes("Diesel")&&/naft|diesel/.test(normalized(car.fuel)))return false;
+ if(f.fuelOptions&&!f.fuelOptions.includes(fuelKind(car.fuel)))return false;
+ if(f.bodyOptions&&!f.bodyOptions.some(x=>normalized(x)===normalized(car.body)))return false;
+ if(f.driveOptions&&!f.driveOptions.some(x=>drivetrainMatches(car.drivetrain,x)))return false;
+ if(f.minBudget&&!(parseNumeric(car.price)>=f.minBudget)||f.maxPower!=null&&!(parsePowerKw(car.power)>0&&parsePowerKw(car.power)<=f.maxPower))return false;
+ if(f.minRange&&!(car.rangeKm>=f.minRange)||f.minTow&&!(car.towKg>=f.minTow))return false;
+ if(f.cylinders&&!(car.cylinders===f.cylinders||wordIn(normalized(car.engine),f.layout)))return false;
+ if(f.layout&&!wordIn(normalized(car.engine),f.layout))return false;
+ return true;
+}
+
+
+// Optional, operator-controlled feed. No URL comes from a user's request.
+// Mandatory attributes belong to ONE configuration, price in EUR incl. VAT.
+const DAY=86400000;
+function freshDate(s,maxDays=90){
+ if(!/^\d{4}-\d\d-\d\d$/.test(s)||!Number.isFinite(Date.parse(s)))return false;
+ const age=Date.now()-Date.parse(s);
+ return new Date(Date.parse(s)).toISOString().slice(0,10)===s&&age>=0&&age<maxDays*DAY;
+}
+function supplierRow(row,asOf){
+ if(!row||typeof row!=="object"||row.available===false)return null;
+ const c={asOf,supplier:true};
+ for(const k of ["brand","model","body","engine","fuel","transmission","drivetrain"]){
+   c[k]=cleanString(row[k],100);
+   if(!c[k]||/^(?:null|unknown|neoverene|-|n\/a)$/i.test(normalized(c[k])))return null;
+ }
+ if(!Number.isInteger(row.seats)||row.seats<1||row.seats>9)return null;
+ const {priceEUR,powerKw}=row;
+ if(!Number.isFinite(priceEUR)||priceEUR<1000||priceEUR>5e7||!Number.isFinite(powerKw)||powerKw<1||powerKw>5000)return null;
+ if(row.currency&&row.currency!=="EUR"||row.vatIncluded!==true||row.market!=="SK")return null;
+ for(const k of ["priceSource","photoSource","image","officialUrl","configurator","tech"]){
+   const url=typeof row[k]==="string"&&row[k].length<1800&&safeHttpsUrl(row[k]);
+   if(url)c[k]=url;
+ }
+ if(!c.priceSource||!c.photoSource||!c.image)return null;
+ c.brand=canonicalizeBrand(c.brand);
+ c.name=c.brand+" "+c.model;
+ c.body=bodyVocabulary[foldQuery(c.body)]||c.body;
+ c.power=+powerKw.toFixed(2)+" kW";
+ c.price=+priceEUR.toFixed(2)+" €";
+ for(const k of ["seats","modelYear","ps","lengthMm","widthMm","heightMm","tankL","trunkLiters","towKg","torqueNm","cylinders","wheelbaseMm","rangeKm","maxKmh","sprint","weightKg"])
+   if(Number.isFinite(row[k])&&row[k]>0&&row[k]<50000&&(k==="sprint"||Number.isInteger(row[k])))c[k]=row[k];
+ for(const k of ["trim","consumptionWltp","priceNote","generation","comfort"])if(typeof row[k]==="string")c[k]=cleanString(row[k],180);
+ return c;
+}
+let feedCache=[],feedRefresh=0,feedPending=null;
+async function loadSupplier(url){
+ const r=await fetch(url,{headers:{Accept:"application/json"},redirect:"error",signal:AbortSignal.timeout(2500)});
+ if(!r.ok||!r.body)throw Error("feed unavailable");
+ const chunks=[];let total=0;
+ for await(const part of r.body){
+   total+=part.length;
+   if(total>5000000)throw Error("feed size");
+   chunks.push(part);
+ }
+ const data=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+ if(!freshDate(data.asOf,31)||!Array.isArray(data.cars)||data.cars.length>5000)throw Error("feed format");
+ const rows=data.cars.map(r=>supplierRow(r,data.asOf)).filter(Boolean);
+ if(!rows.length&&data.cars.length)throw Error("no usable rows");
+ return rows;
+}
+async function supplierRows(){
+ const url=safeHttpsUrl(process.env.CARMATCH_FEED_URL);
+ if(!url)return [];
+ if(Date.now()>=feedRefresh&&!feedPending){
+   feedPending=loadSupplier(url).then(rows=>{
+     feedCache=rows;feedRefresh=Date.now()+300000;
+   }).catch(()=>{
+     feedRefresh=Date.now()+60000;
+     console.warn("CARMATCH AI: feed unavailable, using last valid inventory");
+   }).finally(()=>{feedPending=null});
+ }
+ if(feedPending)await feedPending;
+ return feedCache.length&&freshDate(feedCache[0].asOf,31)?feedCache:[];
+}
+
+// Build the search index from the inventory. No query templates or per-query lists.
+const modelPart=s=>foldQuery(String(s||"").replace(/\+/g," plus "))
+ .replace(/\b(x|cx|mx|ix|i|ev|k|es|rav|bz|q) (\d{1,2})\b/g,"$1$2")
+ .replace(/\b(ioniq)(\d)\b/g,"$1 $2");
+const nameKey=c=>canonBrand(c.brand)+" "+modelPart(c.model);
+function identityIndex(rows){
+ const makes=new Map(),models=new Map(),badges=new Set();
+ const makeKeys=new Set([...Object.keys(OFFICIAL_ROOTS),...Object.values(origins).flatMap(s=>s.split("|")),...premiumMakes,...rows.map(c=>canonBrand(c.brand))]);
+ for(const key of makeKeys)for(const alias of brandAliases(key))makes.set(foldQuery(alias),key);
+ for(const [a,b] of Object.entries({skodu:"skoda",skody:"skoda",skodovku:"skoda",skodovka:"skoda",skodoviek:"skoda",toyotu:"toyota",toyoty:"toyota",kiu:"kia",mazdu:"mazda",mazdy:"mazda",daciu:"dacia",mercedesu:"mercedes benz"}))makes.set(a,b);
+ for(const c of rows){
+   const key=nameKey(c),name=modelPart(c.model);
+   for(const t of normalized(c.engine).split(" "))
+     if(/^(?:m?\d{3}[ide]|[ms]\d{2}[ide]?|[xes]drive\d{2}[ide]?)$/.test(t))badges.add(t);
+   const basic=name.replace(/ (?:kombi|touring(?: sports)?|sedan|hatchback|sportswagon|cabrio|fastback|kupe|e tech|electric)$/,"");
+   const aliases=new Set([name,basic]);
+   if(name.startsWith("rad ")){
+     const number=name.slice(4,5);
+     aliases.add("rad "+number);
+     aliases.add("radu "+number);
+     aliases.add("rada "+number);
+     aliases.add(number+" series");
+   }
+   for(const a of aliases){
+     if(!a||a.length<2||/^\d{1,2}$/.test(a)||Object.hasOwn(bodyVocabulary,a)||Object.hasOwn(fuelVocabulary,a))continue;
+     if(!models.has(a))models.set(a,new Set());
+     models.get(a).add(key);
+   }
+ }
+ const longest=arr=>[...arr].sort(([a],[b])=>b.length-a.length);
+ return {makes:longest(makes),models:longest(models),badges};
+}
+const INDEX=identityIndex(BUNDLED);
+const inventoryInfo={date:SNAPSHOT_DATE,variants:BUNDLED.length,models:new Set(BUNDLED.map(nameKey)).size,brands:new Set(BUNDLED.map(c=>c.brand)).size};
+function resolveNames(input,index){
+ const f=input.filters;
+ let q=modelPart(input.naturalLanguage);
+ const makes=new Set(),ignore=new Set(),include=new Set(),exclude=new Set();
+ const seen=[];
+ for(const [word,key] of index.makes){
+   if(!wordIn(q,word))continue;
+   if(word==="mini"&&/\bmini (?:auto|auta|suv|dodavka)\b/.test(q))continue;
+   if(negated(q,word)||brandIsAvoided(key,f.avoid))ignore.add(key);
+   else {makes.add(key);seen.push(word)}
+ }
+ if(!input.forceBrand&&ignore.has(f.brand))delete f.brand;
+ if(ignore.size)f.avoid=[...new Set([f.avoid,...ignore].filter(Boolean).join(", ").split(", "))].join(", ");
+ if(!input.forceBrand&&makes.size){
+   if(makes.size===1)f.brand=[...makes][0];
+   else {delete f.brand;f.brands=[...makes]}
+ }
+ const codes=q.split(" ").filter(t=>index.badges.has(t));
+ if(codes.length)f.badges=codes;
+ if(f.model)q=modelPart(f.model);
+ if(!f.model&&/\bgran kupe\b/.test(q)&&!input.forceBody&&f.body==="Kupé")delete f.body;
+ for(const [a,names] of index.models){
+   if(!wordIn(q,a))continue;
+   const dest=negated(q,a)||[...ignore].some(key=>wordIn(q,foldQuery(key)+" "+a))?exclude:include;
+   for(const name of names)dest.add(name);
+   q=without(q,a);
+ }
+ if(include.size){f.modelNames=[...include];delete f.model}
+ if(exclude.size)f.excludedModels=[...exclude];
+ if(f.model)f.model=modelPart(f.model);
+ if(codes.length||include.size||f.model)return;
+ // Keep a possible unknown model constraint instead of substituting unrelated stock.
+ for(const word of seen){
+   const after=(" "+q+" ").split(" "+word+" ")[1]?.trim().split(" ")[0]||"";
+   if(after==="model"&&/\bmodel [a-z0-9]\b/.test(q)){
+     f.model=q.match(/\bmodel [a-z0-9]\b/)[0];break;
+   }
+   if(!after||after.length<2||/^(?:od|do|za|na|nad|pod|so|pre|bez|nie|okrem|ale|alebo|iba|len|aj|max\w*|min\w*|aspon|nov\w*|nad|ro[dk]\w*|vys\w*|velk\w*|pohon\w*|aut\w*|sport\w*|uspor\w*|lacn\w*|mens\w*|luxus\w*|vykon\w*|cen\w*|model\w*|\d{1,2}|\d+(?:k|kw|eur|miest\w*)|20\d\d)$/.test(after))continue;
+   if([bodyVocabulary,fuelVocabulary,driveVocabulary].some(d=>Object.hasOwn(d,after))||["manual","automat"].includes(after)||index.makes.some(([k])=>k===after))continue;
+   if(!input.forceBrand)f.model=after;
+   break;
+ }
+}
+function intentFor(input){
+ const f=input.filters,q=foldQuery(input.naturalLanguage+" "+(f.style||""));
+ const performance=/\b(?:sportov\w*|rychl\w*|vykonn\w*|siln\w*|(?:vysok\w*|velk\w*) vykon\w*|najsiln\w*)\b/.test(q);
+ const economy=/\b(?:usporn\w*|nizk\w* spotreb\w*|ekonomick\w*)\b/.test(q);
+ const city=/\b(?:mest\w*|male|kratk\w*|kompaktn\w*)\b/.test(q);
+ const space=/\b(?:rodinn\w*|priestrann\w*|rodin\w*|velk\w* kuf\w*)\b/.test(q);
+ const comfort=/\b(?:pohodl\w*|komfort\w*|elegant\w*|luxus\w*|dlhe cesty)\b/.test(q);
+ const priceFirst=/\b(?:najlacn\w*|lacn\w*)\b/.test(q);
+ const unsupported=/\b(?:jazden\w*|bazar\w*|ojazden\w*|veteran\w*|motork\w*|nakladn\w*|vodik\w*|cng|karavan\w*|dodavk\w*)\b/.test(q);
+ const unexplained=/\b(?!(?:v6|v8|v10|v12|r6|r8|v4|v3|eur\d+|do\d+|nad\d+|max\d+|od\d+|aspon\d+|min\d+|co2|euro\d+|mpv\d+|suv\d+|4x4|4x2|4wd)\b)[a-z]{1,6}\d{1,4}[a-z]?\b/.test(q)&&!(f.modelNames||f.badges||f.model||f.layout);
+ const meaningful=Object.keys(f).length||performance||economy||city||space||comfort||priceFirst||/\b(?:auto|auta|vozidl\w*|automobil\w*)\b/.test(q);
+ return {performance,economy,city,space,comfort,priceFirst,unsupported:unsupported||unexplained||!meaningful};
+}
+function preference(c,p,amount,kw){
+ if(p.priceFirst)return -amount;
+ let score=-Math.log(amount)*4;
+ if(p.performance)score+=kw*.15;
+ if(p.economy){
+   const usage=parseNumeric(c.consumptionWltp);
+   score+=fuelKind(c.fuel)==="Elektrické"?9:usage?18-2*usage:0;
+ }
+ if(p.city)score+=c.lengthMm?(4700-c.lengthMm)/75:c.body==="Hatchback"?6:0;
+ if(p.space)score+=(c.trunkLiters||0)/130+Math.min(2,c.seats-5)+(c.comfort?1:0);
+ if(p.comfort)score+=(premiumMakes.has(canonBrand(c.brand))?4:0)+(/automat/i.test(c.transmission)?1:0)+(c.comfort?2:0);
+ return score;
+}
+function catalogue(input,similar,supplier=[],archive=false){
+ const rows=freshDate(SNAPSHOT_DATE)||archive?BUNDLED:[];
+ const pool=supplier.length?[...supplier,...rows]:rows;
+ resolveNames(input,supplier.length?identityIndex(pool):INDEX);
+ const p=intentFor(input);
+ if(!pool.length||p.unsupported)return null;
+ const f=input.filters;
+ const {budget,power,...fixed}=f;
+ const choices=[],versions=new Set(),overrides=new Set();
+ for(const car of pool){
+   const key=nameKey(car),id=key+"|"+car.body+"|"+normalized(car.engine)+"|"+normalized(car.trim)+"|"+car.seats+"|"+car.drivetrain+"|"+car.transmission+"|"+car.fuel+"|"+car.power;
+   if(versions.has(id))continue;
+   versions.add(id);
+   if(supplier.length){
+     if(car.supplier)overrides.add(key);
+     else if(overrides.has(key))continue;
+   }
+   try{validateFilters([car],fixed)}catch(e){if(e.code==="FILTER_NOT_VERIFIED")continue;throw e}
+   const amount=parseNumeric(car.price),kw=parsePowerKw(car.power);
+   if(!amount||!kw||!car.priceSource)continue;
+   const over=budget&&amount>budget,under=power&&kw<power;
+   if((over||under)&&(!similar||over&&under||over&&amount>budget*1.35||under&&kw<power*.75))continue;
+   const difference=over?{field:"budget",value:+(amount-budget).toFixed(2)}:under?{field:"power",value:kw}:null;
+   const order=over?amount/budget:under?1+(power-kw)/power:0;
+   const family=key.replace(/ (?:kombi|touring(?: sports)?|sedan|hatchback|sportswagon|cabrio|fastback|kupe|electric|stepway)$/,"");
+   choices.push({car,key:family,difference,order,amount,score:preference(car,p,amount,kw)});
+ }
+ choices.sort((a,b)=>a.order-b.order||b.score-a.score||a.amount-b.amount||a.key.localeCompare(b.key));
+ if(!choices.length||choices[0].difference)return null;
+ // With an upper price only, show multiple price levels within the limit.
+ const priceRange=budget&&!p.priceFirst&&!p.performance&&!p.comfort&&!p.economy&&!p.city&&!p.space&&
+   !f.modelNames&&!f.model&&Object.keys(f).every(k=>["budget","minBudget","avoid"].includes(k));
+ const cars=[],sources=[],names=new Set(),makes=new Set();
+ while(cars.length<3){
+   const next=choices.filter(x=>!names.has(x.key));
+   if(!next.length)break;
+   if(priceRange&&cars.length){
+     const target=budget*(cars.length===1?.7:.95);
+     next.sort((a,b)=>a.order-b.order||Math.abs(a.amount-target)-Math.abs(b.amount-target));
+   }
+   const best=next[0];
+   const pick=(!p.priceFirst&&next.find(x=>x.order===best.order&&!makes.has(x.car.brand)&&x.score>=best.score-3))||best;
+   names.add(pick.key);makes.add(pick.car.brand);
+   const c={...(pick.car.image?pick.car:illustrated(pick.car)),difference:pick.difference,marketStatus:"catalogue",currentModelVerified:false,sourceIds:[]};
+   if(!c.imageCandidates&&c.image)c.imageCandidates=[{url:c.image,source:c.photoSource,illustration:true}];
+   const urls=new Set();
+   for(const [title,url] of [["Cena",c.priceSource],["Model",c.officialUrl],["Technické údaje",c.tech],["Ďalšie podklady",c.equipmentUrl]]){
+     if(!url||urls.has(url))continue;
+     const id="S"+(sources.length+1);
+     urls.add(url);c.sourceIds.push(id);sources.push({id,title,url});
+   }
+   cars.push(c);
+ }
+ const dates=[...new Set(cars.map(c=>c.asOf))];
+ return {cars,sources,outcome:"catalogue",snapshot:dates.length===1?dates[0]:null,archive,
+   specific:!!(f.modelNames||f.model),exactCount:cars.filter(c=>!c.difference).length};
+}
+
 function offlineSearch(state){
   return (!SERPER_API_KEY||pausedForCredits("serper")||state.disabled.serper||state.paused.serper)&&
          (!TAVILY_API_KEY||pausedForCredits("tavily")||state.disabled.tavily||state.paused.tavily);
@@ -5178,15 +5671,15 @@ function completeWorld(online,backup){
   if(cars.length===online.cars.length)return online;
   return {...online,cars,sources,snapshot:backup.snapshot,exactCount:cars.filter(c=>!c.difference).length};
 }
-const cache71=new Map();
+const onlineCache=new Map();
 async function cachedOnline(input,state,world,exact){
  const key=JSON.stringify([input,world,exact]);
- const hit=cache71.get(key);
+ const hit=onlineCache.get(key);
  if(hit?.expires>Date.now())return hit.data;
- const result=world?await globalSearch(input,state,exact):await searchWithAlternatives(input,state);
+ const result=world?await globalSearch(input,state,exact):await buildCars(input,state);
  if(result.cars.length===3&&!state.exhausted?.size){
-  if(cache71.size>=40)cache71.delete(cache71.keys().next().value);
-  cache71.set(key,{data:result,expires:Date.now()+300000});
+  if(onlineCache.size>=40)onlineCache.delete(onlineCache.keys().next().value);
+  onlineCache.set(key,{data:result,expires:Date.now()+300000});
  }
  return result;
 }
@@ -5355,9 +5848,10 @@ async function globalSearch(input,state,exact){
 
 export default async function handler(req, res) {
   res.setHeader?.("Cache-Control","private, no-store");
+  res.setHeader?.("Cache-Control","private, no-store");
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v72" });
+    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v73",catalogue:inventoryInfo });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -5368,8 +5862,8 @@ export default async function handler(req, res) {
   let consumed = false;
   let remaining = null;
 
-  console.info("CARMATCH AI: runtime configuration", {
-    unlimited, dailyLimit, backendVersion: "v72",
+  trace("CARMATCH AI: runtime configuration", {
+    unlimited, dailyLimit, backendVersion: "v73",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -5382,33 +5876,28 @@ export default async function handler(req, res) {
   const state = createSearchState();
   try {
     const requestBody=parseBody(req.body);
-    state.acceptSummary=requestBody.acceptSummary===true;
+    state.acceptSummary=false;
     const world=requestBody.scope==="world";
     const exact=world&&requestBody.model?{brand:cleanString(requestBody.make,80),model:cleanString(requestBody.model,90)}:null;
     if(world&&((!!requestBody.make!==!!requestBody.model)||(exact&&(!exact.brand||!exact.model))))throw new HttpError("Vyplň značku aj model.",400,"INVALID_FILTERS");
     const input=normalizeInput(exact?{...requestBody,naturalLanguage:"Detail vozidla"}:requestBody);
     const worldBackup=world&&!exact&&!requestBody.compareCatalogues?catalogue(input,requestBody.similar===true):null;
     if(world&&!exact&&!worldBackup&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)throw new HttpError("Zadaj konkrétny model.",503,"WORLD_AI_REQUIRED");
-    const quick=!world&&(requestBody.catalogue===true||input.filters.body==="Pickup"&&requestBody.catalogue!==false)&&!requestBody.compareCatalogues?catalogue(input,requestBody.similar===true):null;
-    state.partialPickup=!!quick && input.filters.body==="Pickup" && quick.cars.length<3;
+    let quick=null;
     state.world=world;
     state.worldBackup=!!worldBackup;
     const compare=requestBody.compareCatalogues===true;
-    const usePool=compare || (!input.filters.brandOrigin&&!input.filters.brand&&simpleCatalogueRequest(input));
-    const directPossible=openRequest(broaden(input))||usePool||simpleCatalogueRequest(broaden(input))||plainBudget(input)||plainBudget(broaden(input));
+    const usePool=compare;
     if (compare && (!canOfferComparison(input.filters)||input.filters.brandOrigin||input.naturalLanguage)) {
       throw new HttpError("Skontroluj filtre porovnania.",400,"INVALID_COMPARISON");
     }
-    console.info("CARMATCH AI: normalized user requirements", {
-      filters: input.filters,
+    trace("CARMATCH AI: normalized user requirements", {
+      fields: Object.keys(input.filters),
       naturalLanguagePresent: Boolean(input.naturalLanguage)
     });
 
     if (!SUPABASE_URL || !SUPABASE_API_KEY) {
       throw new HttpError("Supabase nie je nakonfigurovaný vo Vercel Environment Variables.", 500, "SUPABASE_CONFIG");
-    }
-    if (!world&&!quick&&!directPossible && !GROQ_API_KEY && !OPENROUTER_API_KEY) {
-      throw new HttpError("AI poskytovateľ nie je nakonfigurovaný. Nastav GROQ_API_KEY alebo OPENROUTER_API_KEY.", 500, "AI_CONFIG");
     }
     token = bearerToken(req);
     await verifyUser(token);
@@ -5417,22 +5906,38 @@ export default async function handler(req, res) {
     consumed = quota.consumed;
     remaining = quota.remaining;
 
+    if(!world&&!compare){
+      const supplier=await supplierRows();
+      quick=catalogue(input,requestBody.similar===true,supplier);
+      if(!quick&&!freshDate(SNAPSHOT_DATE)&&Date.now()>Date.parse(SNAPSHOT_DATE)){
+        quick=catalogue(input,requestBody.similar===true,supplier,true);
+      }
+      state.hasLocal=!!quick;
+      if(quick&&(!quick.specific&&quick.exactCount<3||quick.archive))
+        state.deadlineAt=Math.min(state.deadlineAt,Date.now()+REQUEST_SAFETY_BUFFER_MS+6500);
+    }
     let result;
     if(worldBackup&&((offlineSearch(state)&&input.filters.budget)||(!GROQ_API_KEY&&!OPENROUTER_API_KEY))){
       result=worldBackup;
-    }else if(quick?.cars.length===3||quick&&input.filters.body==="Pickup"&&offlineSearch(state)||quick&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)result=quick;
+    }else if(quick&&(quick.specific||quick.exactCount===3&&!quick.archive||offlineSearch(state)||!GROQ_API_KEY&&!OPENROUTER_API_KEY))result=quick;
     else {
       try {
+        if(!world&&!usePool&&!GROQ_API_KEY&&!OPENROUTER_API_KEY&&!openRequest(input)&&!plainBudget(input))
+          throw new HttpError("V katalógu chýba zodpovedajúci model.",422,"NO_MODELS");
         result=!world&&usePool?await catalogueComparison(input,state):await cachedOnline(input,state,world,exact);
+        if(!world){
+          validateFilters(result.cars,input.filters);
+          if(quick&&result.outcome==="verified"&&result.cars.length<=quick.exactCount)result=quick;
+        }
       } catch(err){
         const unavailable=((SERPER_API_KEY||TAVILY_API_KEY)&&offlineSearch(state))||state.worldWebError;
         if(worldBackup&&["NO_MODELS","WORLD_SOURCES_DOWN","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","WEB_SEARCH_UNAVAILABLE"].includes(err.code)){
           result=worldBackup;
-          console.info("CARMATCH AI: world catalogue fallback",{reason:err.code,exactCount:result.exactCount});
+          trace("CARMATCH AI: world catalogue fallback",{reason:err.code,exactCount:result.exactCount});
         }else if(world&&unavailable&&err.code==="NO_MODELS"){
           throw new HttpError("Vyhľadávanie je dočasne obmedzené.",503,"WORLD_SOURCES_DOWN");
         }else{
-          if(!quick||!(err instanceof HttpError)||err.statusCode<422)throw err;
+          if(!quick||err instanceof HttpError&&err.statusCode<422)throw err;
           result=quick;
         }
       }
@@ -5442,113 +5947,55 @@ export default async function handler(req, res) {
       result={...result,cars:result.cars.map(illustrated)};
 
     }
-    const partial=result.outcome==="catalogue"?result.exactCount<3:world?
+    const partial=result.outcome==="catalogue"?result.exactCount<3||result.archive:result.outcome==="verified"?result.cars.length<3||result.cars.some(c=>!c.imageCandidates?.length):world?
       result.exactCount<3||result.cars.length<(exact?1:3)||result.cars.some(c=>!c.imageCandidates?.length||!(c.power||c.price||c.lengthMm||c.engine||c.body||c.production)):
-      !!result.expanded||result.cars.some(c=>!c.imageCandidates?.length);
+      !!result.expanded||result.cars.some(c=>!c.imageCandidates?.length||!parsePowerKw(c.power)||!parseNumeric(c.price)||!c.priceSource||!c.engine||normalized(c.engine)==="neoverene");
     let refunded=false;
     if(partial&&consumed){
       consumed=false;
       refunded=(await refundSearch(token)).refunded===true;
       if(refunded&&Number.isInteger(remaining))remaining=Math.min(DAILY_LIMIT,remaining+1);
     }
-    if(result.outcome)return json(res,200,{...result,remaining,refunded,unlimited,dailyLimit,backendVersion:"v72"});
-    result={...result};
-
-    if(input.filters.body==="Kabriolet" && state.openCount>=3 && !result.warning)result.warning="Údaje pochádzajú priamo od výrobcov.";
-    if(input.filters.body==="Kabriolet" && /kvalitn\w* motor/.test(normalized(input.naturalLanguage)))
-      result.warning=[result.warning,"Kvalitu a dlhodobú spoľahlivosť motora sme samostatne nehodnotili."].filter(Boolean).join(" ");
-    if(!result.warning && /pohodln\w* interier/.test(normalized(input.naturalLanguage)))
-      result.warning="Našli sme tri vozidlá. Pohodlie interiéru si over pri skúšobnej jazde.";
+    console.info("CARMATCH AI v73",{
+      mode:result.outcome||"online",cars:result.cars.length,exact:result.exactCount??result.cars.length,
+      elapsedMs:Date.now()-state.startedAt,aiCalls:state.aiCalls||0,refunded
+    });
+    if(result.outcome)return json(res,200,{...result,remaining,refunded,unlimited,dailyLimit,backendVersion:"v73"});
     return json(res, 200, {
       cars: result.cars,
       sources: result.sources,
       remaining,
       
-      unlimited, dailyLimit, backendVersion: "v72",
+      unlimited, dailyLimit, backendVersion: "v73",
       expandedBrands:result.expanded===true,
       warning: result.warning||null,
       message:"Našli sme tri autá.",refunded
     });
   } catch (error) {
-    const referenceOnly=!!state.references?.length&&!state.openMatches?.length;
-    const matches=referenceOnly?state.references:state.openMatches;
-    const partial=state.acceptSummary&&matches?.length>0&&matches.length<3&&error instanceof HttpError&&
-      ["WEB_SEARCH_UNAVAILABLE","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","CURRENT_EU_MODELS_NOT_VERIFIED",
-       "FILTER_CANDIDATES_NOT_FOUND","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","FINAL_FILTER_VALIDATION_FAILED"].includes(error.code);
-    if(partial)console.info("CARMATCH AI: incomplete comparison",{code:error.code,referenceOnly,count:matches.length});
-    else console.error("CARMATCH AI v72 backend error:", {
-      message: cleanString(error?.message, 700),
-      code: error?.code || "BACKEND_ERROR",
-      statusCode: Number(error?.statusCode) || 500,
-      details: error?.details
-    });
-
+    console.error("CARMATCH AI v73 search failed",{code:error?.code||"BACKEND_ERROR",status:Number(error?.statusCode)||500});
     let refund = { refunded: false };
     if (consumed && token) {
       refund = await refundSearch(token);
-      console.info("CARMATCH AI: refund result",{refunded:refund.refunded===true,code:error?.code});
+      trace("CARMATCH AI: refund result",{refunded:refund.refunded===true,code:error?.code});
     }
 
     const status = error instanceof HttpError ? error.statusCode : 500;
     const code = error instanceof HttpError ? error.code : "BACKEND_ERROR";
-    const verification = ["CURRENT_EU_MODELS_NOT_VERIFIED","FILTER_CANDIDATES_NOT_FOUND","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","FINAL_FILTER_VALIDATION_FAILED"].includes(code);
-    if(partial){
-      const note=unlimited?"":refund.refunded?" Pokus sme ti vrátili.":" Vrátenie pokusu sa nepodarilo potvrdiť.";
-      return json(res,200,{outcome:"incomplete",code:"INSUFFICIENT_VERIFIED_MODELS",matches,referenceOnly,
-        message:referenceOnly?"Živú ponuku sa nepodarilo overiť. Zobrazené ceny sú zo staršieho cenníka. Aktuálnu cenu a dostupnosť si over u predajcu."+note:
-        "Tri rôzne modely sa nepodarilo overiť. Zobrazujeme verzie s doloženou cenou. Spoľahlivosť motora sme nehodnotili."+note,
-        refunded:!!refund.refunded,remaining:refund.refunded&&Number.isInteger(remaining)?Math.min(DAILY_LIMIT,remaining+1):null,
-        unlimited,dailyLimit,backendVersion:"v72"});
-    }
-    let message = "Vyhľadávanie je dočasne nedostupné. Skús to o chvíľu znova.";
-    if (code==="CATALOGUE_UNAVAILABLE" || (status===422 && code==="FILTER_NOT_VERIFIED")) message=error.message;
-    else if (status === 400 || status === 429) message = cleanString(error.message, 300);
-    else if (status === 401) message = "Prihlásenie vypršalo. Prihlás sa znova.";
-    else if (status === 504) message = "Overovanie trvalo príliš dlho. Skús to znova.";
-    else if (code === "FILTER_CANDIDATES_NOT_FOUND") {
-      const count = error.details?.verifiedCandidates?.length ?? 0;
-      const details=error.details||{};
-      const notes=[`Predbežný výber podľa filtrov — ${count} z 3.`];
-      for (const car of details.confirmed||[]) {
-        const price = new Intl.NumberFormat("sk-SK").format(car.priceEUR);
-        notes.push(`${car.name} má ${car.seats} miest, výkon ${car.power} a podľa cenníka stojí ${price} €.`);
-      }
-      if (Object.keys(details.deniedHosts||{}).length || Object.keys(details.timeoutHosts||{}).length)
-        notes.push("Časť stránok výrobcov bola nedostupná.");
-      notes.push(details.germanOnly ? "Skús rovnaké zadanie bez obmedzenia na nemecké značky." :
-        "Skús upraviť filtre alebo zopakovať vyhľadávanie neskôr.");
-      message=notes.join(" ");
-    }
-    else if (verification) message = "Nepodarilo sa overiť tri autá podľa tvojich požiadaviek. Skús upraviť filtre alebo vyhľadať znova neskôr.";
-    const interrupted = ["AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","WEB_SEARCH_UNAVAILABLE"].includes(code);
-    if(code==="WEB_SEARCH_UNAVAILABLE"){
-      message=state.exhausted?.size===2?"Obe služby webového vyhľadávania vyčerpali dostupný limit.":"Webové vyhľadávanie je dočasne nedostupné.";
-      if(Number.isInteger(state.openCount))message+=" Priamo v katalógoch sa podarilo overiť "+state.openCount+" z 3 kabrioletov.";
-    }
-    if (code==="AI_UNAVAILABLE") message="Služba AI nedokončila výber. Skús to o chvíľu znova.";
-    if (interrupted && state.confirmed?.length) {
-      message += " Pred prerušením sme overili " + state.confirmed.map(car=>
-        `${car.name} (${car.seats} miest, ${car.power}, ${new Intl.NumberFormat("sk-SK").format(car.priceEUR)} €)`
-      ).join(", ") + ".";
-    }
-    if(code==="WORLD_SOURCES_DOWN")message="Vyhľadávanie vo svete je dočasne obmedzené. Skús to neskôr.";
-    if(code==="NO_MODELS")message="Nenašli sme model podľa zadania.";
-    if (consumed) message += refund.refunded ? " Vyhľadávanie sme ti vrátili." : " Vrátenie vyhľadávania sa nepodarilo potvrdiť.";
+    let message="Vyhľadávanie je dočasne nedostupné. Skús to o chvíľu.";
+    if(status===401)message="Prihlás sa znova.";
+    else if(status===400||status===429)message=cleanString(error.message,160);
+    else if(status===422||/^(FILTER_|NO_MODELS|CURRENT_EU_|FINAL_FILTER)/.test(code))message="V ponuke sme nenašli zhodu. Skús upraviť filtre.";
+    else if(code==="WEB_SEARCH_UNAVAILABLE"||code==="WORLD_SOURCES_DOWN")message="Ďalšie zdroje sú dočasne nedostupné.";
+    else if(status===504)message="Vyhľadávanie trvalo príliš dlho. Skús to znova.";
     return json(res, status, {
       message,
       error: message,
       code,
-      unlimited, dailyLimit, backendVersion: "v72",
-      ...(interrupted ? {searchSummary:{researched:state.researched||0,
-        stopReason:code,confirmed:state.confirmed||[]}} : {}),
-      ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
-        searchSummary:{researched:error.details?.researchedCandidates,
-          stopReason:error.details?.stopReason,confirmed:error.details?.confirmed||[]}
-      } : {}),
+      unlimited, dailyLimit, backendVersion: "v73",
       remaining:refund.refunded && Number.isInteger(remaining)?Math.min(DAILY_LIMIT,remaining+1):undefined,
       refunded: Boolean(refund.refunded),
       refundError: consumed && !refund.refunded ? "REFUND_UNCONFIRMED" : undefined
     });
   }
 }
-// END CARMATCH AI v72
+// END CARMATCH AI v73
