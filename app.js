@@ -19,19 +19,8 @@
     unlimited = limit === null;
     $("usageCount").textContent=unlimited?"Testovací režim":Number.isInteger(n)?"Dnes zostáva "+n+" z "+limit:"Denný limit "+limit;
   }
-  const world=()=>form.elements.scope.value==="world";
-  const single=()=>world()&&$("single").checked;
-  const action=()=>single()?"Nájsť model":"Porovnať autá";
-  function modes(){
-    $("year").min=world()?1886:2000;
-    $("international").hidden=!world();
-    $("onlineRow").hidden=world();
-    $("identity").hidden=!single();
-    $("general").hidden=single();
-    $("similarRow").hidden=single()||(!world()&&$("online").checked);
-    label.textContent=action();
-    query.placeholder=world()?"Napríklad japonské športové autá z 90. rokov.":"Napríklad sedemmiestne SUV do 70 000 € s výkonom nad 150 kW.";
-    const examples=world()?[["Japonsko","Japonské športové autá z 90. rokov"],["USA","Americké pickupy"],["Čína","Čínske elektromobily"]]:
+  function resetView(){
+    const examples=
       [["Do 20 000 €","Auto do 20 000 €"],["Rodinné SUV","SUV pre 7 osôb do 70 000 €, nad 150 kW"],["Kabriolet","Kabriolet nad 150 koní do 50 000 €"]];
     form.querySelectorAll(".example-chip").forEach((el,i)=>{[el.textContent,el.dataset.example]=examples[i]});
     section.hidden=true;status("");
@@ -69,18 +58,13 @@
       if (value) filters[id === "avoidBrands" ? "avoid" : id] = value;
     }
     if ($("maxConsumption")?.value) filters.maxConsumption=$("maxConsumption").valueAsNumber;
-    const naturalLanguage=single()?"":query.value.trim().slice(0,1000);
-    const make=$("make").value.trim(),model=$("model").value.trim();
-    if(single()){
-      if(!make||!model){status("Zadaj značku aj model.","error");return null}
-      return {scope:"world",make,model,filters};
-    }
+    const naturalLanguage=query.value.trim().slice(0,1000);
     if (!naturalLanguage && !Object.keys(filters).length) {
       status("Napíš požiadavku alebo nastav aspoň jeden filter.", "error");
       query.focus();
       return null;
     }
-    return { naturalLanguage, filters,scope:world()?"world":"sk",catalogue:!world()&&!$("online").checked,similar:(world()||!$("online").checked)&&$("similar").checked };
+    return {naturalLanguage,filters,scope:"sk",catalogue:true,similar:$("similar").checked};
   }
 
   function failure(message) {
@@ -123,15 +107,13 @@
         if(Number.isInteger(data?.remaining))usage(data.remaining,data.dailyLimit);
         if(data?.code==="DAILY_LIMIT_REACHED")throw failure("Denný limit si vyčerpal. Skús to zajtra.");
         if(response.status===400)throw failure("Skontroluj zadanie a filtre.");
-        if(world()&&["WORLD_AI_REQUIRED","AI_UNAVAILABLE"].includes(data?.code))throw failure("Skús vyhľadať konkrétnu značku a model.");
-        if(data?.code==="WORLD_SOURCES_DOWN")throw failure("Svetové vyhľadávanie je dočasne obmedzené. Skús to neskôr.");
         if(response.status===422||/^(FILTER_|CURRENT_|FINAL_FILTER)/.test(data?.code))throw failure("Skús menej filtrov alebo presnejší názov modelu.");
         throw failure(fallback);
       }
       const cars=data?.cars;
       if(!Array.isArray(cars)||!cars.length||cars.length>3||
-        (data.outcome!=="world"&&data.outcome!=="catalogue"&&cars.length!==3)||
-        cars.some(c=>!c?.brand||!c.model||!(c.currentModelVerified===true||c.marketStatus===data.outcome&&["world","catalogue"].includes(data.outcome))||
+        (data.outcome!=="catalogue"&&cars.length!==3)||
+        cars.some(c=>!c?.brand||!c.model||!(c.currentModelVerified===true||c.marketStatus===data.outcome&&data.outcome==="catalogue")||
          !c.sourceIds?.some(id=>data.sources?.some(s=>s.id===id&&secure(s.url))))||
         new Set(cars.map(c=>(c.brand+c.model).toLowerCase().replace(/\s/g,""))).size!==cars.length)
         throw failure("Skús vyhľadávanie znova.");
@@ -293,9 +275,9 @@
       const sources=new Map(data.sources.map(s=>[s.id,s]));
       results.replaceChildren(...data.cars.map((c,i)=>card(c,i,sources)));
       usage(data.remaining,data.dailyLimit);
-      $("resultsTitle").textContent=data.single?"Detail modelu":data.cars.length===3?"Tvoje porovnanie":"Dostupné modely";
+      $("resultsTitle").textContent=data.cars.length===3?"Tvoje porovnanie":"Dostupné modely";
       $("resultNotice").textContent=data.outcome==="catalogue"?"Slovenský katalóg k 27. 12. 2026 · Ilustračné fotografie":
-        data.snapshot?"Svetový výber dopĺňa slovenský katalóg k 27. 12. 2026.":data.outcome==="world"?"Svetový prehľad · Výbava a fotografie sa môžu líšiť podľa verzie.":"Slovenská ponuka";
+        "Slovenská ponuka";
       status("");
       section.hidden=false;
       section.scrollIntoView({block:"start"});
@@ -307,7 +289,7 @@
       clearTimeout(notice);
       for(const el of locked)el.disabled=false;
       busy = button.disabled = false;
-      label.textContent=action();
+      label.textContent="Porovnať autá";
     }
   }
 
@@ -330,7 +312,7 @@
   window.findCars = findCars;
   count();
   button.disabled = false;
-  form.addEventListener("reset",()=>setTimeout(()=>{modes();count();$("advanced").open=false;$("length").setCustomValidity("")},0));
-  for(const el of form.querySelectorAll('[name="scope"],#single,#online,#similar'))el.onchange=modes;
-  modes();
+  form.addEventListener("reset",()=>setTimeout(()=>{resetView();count();$("advanced").open=false;$("length").setCustomValidity("")},0));
+  $("similar").onchange=resetView;
+  resetView();
 })();
