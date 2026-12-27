@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v71
+// CARMATCH AI v72
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -215,6 +215,7 @@
     if(sub.length)body.append(node("small","",sub.join(" · ")));
     const amount=price(c.price)||(/^\d+ (USD|GBP|JPY|CAD|AUD|CNY|INR|KRW|CHF|£)$/.test(c.price)?number(parseInt(c.price))+" "+c.price.split(" ")[1]:null);
     if(amount)body.append(node("div","price",amount));
+    if(c.priceNote)body.append(node("small","",c.priceNote));
     const grid=(parent,fields)=>{
       const dl=node("dl");
       for(const [k,v] of fields)if(known(v))dl.append(node("dt","",k),node("dd","",v));
@@ -223,6 +224,7 @@
     grid(body,[[c.powerType?"Výkon systému":"Výkon",c.ps?c.power+" / "+c.ps+" k":power(c.power)],["Motor",c.engine],["Palivo",c.fuel],
       ["Prevodovka",c.transmission],["Pohon",({FWD:"Predný",RWD:"Zadný",AWD:"4×4","4x4":"4×4","4x2":"4×2"})[c.drivetrain]||c.drivetrain],
       ["Počet miest",c.seats],[c.trunkLabel||"Kufor",unit(c.trunkLiters," l")],["Spotreba WLTP",c.consumptionWltp],["Dojazd WLTP",unit(c.rangeKm," km")]]);
+    if(c.comfort)body.append(node("p","",c.comfort));
     const d=node("details");
     d.append(node("summary","","Ďalšie údaje"));
     grid(d,[["Dĺžka",unit(c.lengthMm," mm")],["Šírka",unit(c.widthMm," mm")],["Výška",unit(c.heightMm," mm")],["Hmotnosť",unit(c.weightKg," kg")],["Výroba",c.production],["Rázvor",unit(c.wheelbaseMm," mm")],["Krútiaci moment",unit(c.torqueNm," Nm")],
