@@ -1,6 +1,6 @@
 "use strict";
 
-// CARMATCH AI v71. Unlimited only in test deployments.
+// CARMATCH AI v72. Unlimited only in test deployments.
 const DAILY_LIMIT = 5;
 const unlimited = ["preview", "development"].includes(process.env.VERCEL_ENV);
 const dailyLimit = unlimited ? null : DAILY_LIMIT;
@@ -147,7 +147,7 @@ function normalizeFilters(input) {
 
 function inferNaturalLanguageFilters(query) {
   const raw = cleanString(query, MAX_QUERY_LENGTH).replace(/4\s*[x×]\s*4/gi,"4x4");
-  const text = normalized(raw);
+  const text = normalized(raw).replace(/\b(?:pick ?up|pik ?ap)(?:y|ov|om|u|och|mi)?\b/g,"pickup");
   const numericText = raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   const inferred = {};
   const gearbox=text.match(/\b(automat(?:ick\w*|om)?|manual(?:n\w*|om)?)\b/);
@@ -198,9 +198,9 @@ function inferNaturalLanguageFilters(query) {
       }
     }
   }
-  const bodyTypes = { suv: "SUV", kombi: "Kombi", sedan: "Sedan", kupe: "Kupé", hatchback: "Hatchback", mpv: "MPV" };
+  const bodyTypes = { pickup:"Pickup", suv: "SUV", kombi: "Kombi", sedan: "Sedan", kupe: "Kupé", hatchback: "Hatchback", mpv: "MPV" };
   const choices = [];
-  for (const match of text.matchAll(/\b(suv|kombi|sedan|kupe|hatchback|mpv|kabriolet\w*|cabriolet\w*|cabrio|kabrio|convertible|roadster\w*)\b/g)) {
+  for (const match of text.matchAll(/\b(pickup|suv|kombi|sedan|kupe|hatchback|mpv|kabriolet\w*|cabriolet\w*|cabrio|kabrio|convertible|roadster\w*)\b/g)) {
     if (/\b(?:nechcem|bez|nie|okrem|ziadne|vylucit)\s*$/.test(text.slice(0,match.index))) {
       (inferred.excludedBodies ||= []).push(bodyTypes[match[1]]||"Kabriolet");
     } else choices.push(bodyTypes[match[1]]||"Kabriolet");
@@ -281,6 +281,8 @@ function normalizeInput(body) {
   if(explicit.fuel)delete filters.excludedFuels;
   if(explicit.body)delete filters.excludedBodies;
   if(inferred.avoid&&explicit.avoid)filters.avoid=[...new Set([inferred.avoid,explicit.avoid])].join(", ");
+  if(/^(pick ?up|pik ?ap)$/.test(normalized(filters.body)))filters.body="Pickup";
+  if(filters.body==="Pickup"&&/\brodinn\w*\b/.test(normalized(naturalLanguage))&&!filters.seats)filters.seats=5;
   if(openBody.test(normalized(filters.body)))filters.body="Kabriolet";
   const brand=namedPreference(naturalLanguage,filters);
   if(brand)filters.brand=brand;
@@ -3702,7 +3704,8 @@ function fuelKind(value) {
 }
 
 function validateFilters(cars, filters) {
-  for (const car of cars) {
+  for (let car of cars) {
+    if(/^(pick ?up|pik ?ap)( truck)?$/.test(normalized(car.body)))car={...car,body:"Pickup"};
     if(filters.transmission){
       const type=t=>/\b(?:autom\w*|at|dsg|cvt|dct|e cvt|\d+at)\b/.test(normalized(t))?"auto":
         /\b(?:manu\w*|mt|\d+mt)\b/.test(normalized(t))?"manual":"";
@@ -4393,10 +4396,11 @@ async function buildCars(input, state, prepared=[]) {
           generalSources=[];
         }
       }
+      if (state.partialPickup && state.webError && offlineSearch(state)) throw state.webError;
       const lockedCandidates = [...verifiedByKey.values()].map(item => item.candidate);
       const queuedCandidates = [...candidateQueue];
       const directory=useDirectory(state);
-      if(directory && input.filters.body==="Kabriolet"){
+      if(directory && ["Kabriolet","Pickup"].includes(input.filters.body)){
         // Still check the first two batches of new candidates against official sources.
         if((state.openBatches||0)>=2)break;
         state.openBatches=(state.openBatches||0)+1;
@@ -5044,6 +5048,63 @@ localRows.push(
   fuel:"Elektrické",drivetrain:"RWD",seats:2,transmission:"1-stupňová automatická",sprint:5,rangeKm:507,maxKmh:195,
   priceSource:"https://metis.mgmotor-slovakia.sk/UserFiles/Cennik_Cyberster.pdf",officialUrl:openPages.roadster,configurator:openPages.mg}
 );
+Object.assign(gallery,{
+  "Ford Ranger": [
+    "https://www.autoguru.at/2025/06/ford-ranger-wildtrak-v6-a10-im-test/",
+    "https://www.autoguru.at/wp-content/uploads/2025/06/SG503225.jpg"
+  ],
+  "Volkswagen Amarok": [
+    "https://www.motonews.pl/auta-nowe/auto-7933-volkswagen-amarok.html",
+    "https://img.motonews.pl/ncars-new/2023-05-1avw-amarok-2022.jpg"
+  ],
+  "Toyota Hilux": [
+    "https://todosjazdene.sk/ponuka/3414/toyota-hilux",
+    "https://todosjazdene.sk/gallery/cars/3414/pict/1783346873-12.jpg"
+  ]
+});
+
+// Slovak price snapshots. The VW amount is the undiscounted price of a single stock vehicle.
+const pickups=[
+ {brand:"Ford",model:"Ranger",trim:"Wildtrak Double Cab",engine:"3.0 V6 EcoBlue",power:"177 kW",ps:240,
+  fuel:"Diesel",transmission:"10-stupňová automatická",price:"60627 €",torqueNm:600,sprint:9.7,maxKmh:180,
+  lengthMm:5350,widthMm:1910,wheelbaseMm:3270,consumptionWltp:"10,1 – 10,2 l/100 km",towKg:3500,
+  priceNote:"Cena z konfigurátora bez príplatkovej farby.",comfort:"Akustické čelné sklo a ambientné osvetlenie.",
+  officialUrl:"https://ford.sk/novy-ranger",
+  priceSource:"https://ford.sk/konfigurator/a7879100-db26-4392-835b-1a38ff89fad5/vybrat_pohon",
+  tech:"https://ford.euromotor.sk/wp-content/uploads/2026/01/Ranger-26-01-STD.pdf",
+  equipmentUrl:"https://ford.sk/konfigurator/db096e1b-fe47-432c-b712-3e22fac2c4aa/vybrat_model"},
+ {brand:"Volkswagen",model:"Amarok",trim:"Style",engine:"3.0 TDI V6",power:"177 kW",ps:241,
+  fuel:"Diesel",transmission:"10-stupňová automatická",price:"61598,40 €",torqueNm:600,sprint:8.8,maxKmh:180,
+  lengthMm:5402,widthMm:1917,heightMm:1884,wheelbaseMm:3270,consumptionWltp:"10,4 l/100 km",co2:274,towKg:3500,
+  priceNote:"Cena skladového auta v Senici pred zľavou.",comfort:"Čalúnenie Artvelour.",
+  officialUrl:"https://www.vwuzitkove.sk/amarok/amarok",
+  priceSource:"https://skladove-vozidla.vwuzitkove.sk/search/car/L-2026-0527179-SK",
+  tech:"https://www.vwuzitkove.sk/amarok/amarok/technicke-data/style",
+  equipmentUrl:"https://www.vwuzitkove.sk/amarok/amarok/technicke-udaje-rozmery"},
+ {brand:"Toyota",model:"Hilux",trim:"Executive Double Cab",engine:"2.8 D-4D Hybrid 48 V",power:"150 kW",ps:204,
+  fuel:"Mild hybrid (nafta)",transmission:"6-stupňová automatická",price:"55116 €",torqueNm:500,maxKmh:175,
+  modelYear:2025,lengthMm:5325,wheelbaseMm:3085,tankL:80,consumptionWltp:"10 – 10,7 l/100 km",towKg:3500,
+  priceNote:"Dopredaj skladových vozidiel MY 2025. Výroba na objednávku je ukončená.",
+  comfort:"Vyhrievané predné aj zadné sedadlá.",
+  officialUrl:"https://www.toyota.sk/nove-vozidla/hilux/ponuka-a-ceny",
+  priceSource:"https://pdf.sites.toyota.sk/cennik_hilux.pdf",
+  tech:"https://www.auto-data.net/en/toyota-hilux-double-cab-viii-facelift-2024-2.8d-204hp-mild-hybrid-4x4-automatic-53908",
+  equipmentUrl:"https://www.toyota.co.uk/content/dam/toyota/nmsc/united-kingdom/brochure-archive/hilux/hilux-jan-25.pdf"}
+].map(c=>({...c,seats:5,body:"Pickup",drivetrain:"4x4"}));
+
+function pickupRequest(input){
+ const f=input.filters;
+ if(f.body!=="Pickup"||f.style)return false;
+ const q=normalized(input.naturalLanguage).replace(/\b(?:pick ?up|pik ?ap)(?:y|ov|om|u|och|mi)?\b/g,"pickup")
+  .replace(/(\d)(kw|koni|hp|ps|eur|k)\b/g,"$1 $2");
+ if(/[<>≤≥]/.test(input.naturalLanguage)||/\b(?:pod|od|nad|do|max|najviac)\s+\d+\s+(kw|hp|koni|ps)\b/.test(q)&&!f.power)return false;
+ if(/\b(?:do|max|najviac)\s+\d+\s+(kw|hp|koni|ps)\b/.test(q))return false;
+ if(/\b(?:kw|hp|koni|ps)\b/.test(q)&&!f.power||/\b(?:miest\w*|osob\w*)\b/.test(q)&&!f.seats||
+    /\b(?:eur|k|tisic)\b/.test(q)&&!f.budget||/\b(?:4x4|awd|4wd)\b/.test(q)&&!f.drive||
+    /\b(?:diesel|nafta|benzin|hybrid)\b/.test(q)&&!f.fuel||/\b(?:automat|manual)\b/.test(q)&&!f.transmission)return false;
+ if(/\b(?:19|20)\d\d\b/.test(q)&&!f.year||/\b(?:nad|od)\s+\d+(?: \d{3})? (eur|tisic|k)\b/.test(q))return false;
+ return !q||q.split(" ").every(w=>/^(?:\d+|pickup|auto|auta|hladam|najdi|mi|chcem|pre|rodinu|rodinny|rodinne|rodinnym|novy|nove|s|so|a|v|na|do|za|nad|aspon|minimalne|maximalne|max|najviac|rozpocet|cena|cenou|cene|vykon|vykonom|vysokym|vysoky|silny|vykonny|vykonne|dobrym|dobry|pohodlim|pohodlie|pohodlnym|pohodlny|komfortom|komfortny|interieri|interier|interierom|k|eur|tisic|kw|hp|koni|ps|miest|miestny|miestne|osob|4x4|awd|4wd|automat|manual|diesel|nafta|benzin|hybrid)$/.test(w));
+}
 function illustrated(car) {
  const name=car.brand+" "+car.model;
  const i=Object.keys(gallery).indexOf(name);
@@ -5057,7 +5118,9 @@ function catalogue(input,similar){
  // Do not guess missing constraints in unrestricted natural-language requests.
  if(Date.now()-Date.UTC(2026,11,27)>90*86400000||f.style || !Object.keys(f).length)return null;
  const text=normalized(input.naturalLanguage).replace(/(\d)(kw|koni|eur|k|l|mm|m)\b/g,"$1 $2");
- if(!openRequest(input)&&!simpleCatalogueRequest(input)&&!plainBudget(input)&&text&&
+ const pickup=f.body==="Pickup";
+ if(pickup&&!pickupRequest(input))return null;
+ if(!pickup&&!openRequest(input)&&!simpleCatalogueRequest(input)&&!plainBudget(input)&&text&&
    !text.split(" ").every(w=>/^(?:\d+|hladam|chcem|najdi|mi|auto|auta|nove|novy|sportovy|rodinne|sedemmiestne|suv|hatchback|kabriolet|kabrio|cabrio|do|za|max|maximalne|najviac|aspon|nad|minimalne|od|s|a|pre|vykon|vykonom|kw|koni|eur|k|tisic|miestne|miestny|miest|osob|sedadiel|4x4|awd|fwd|rwd|automat|manual|benzin|diesel|hybrid|kufor|l|dlzka|m|mm|spotreba)$/.test(w)))return null;
  if((/\b(kw|koni|hp|ps)\b/.test(text)&&!f.power)||(/\b(k|eur|tisic)\b/.test(text)&&!f.budget)||
     (/\b(miest\w*|osob|sedadiel)\b/.test(text)&&!f.seats)||(/\bkufor\b/.test(text)&&!f.trunk)||
@@ -5069,7 +5132,7 @@ function catalogue(input,similar){
     /\b(?:automat|manual)\b/.test(text)&&!f.transmission)return null;
  const {budget,power,...fixed}=f;
  const choices=[];
- for(const row of localRows){
+ for(const row of pickup?pickups:localRows){
   const car=illustrated(row);
   try{validateFilters([car],fixed)}catch(e){if(e.code==="FILTER_NOT_VERIFIED")continue;throw e}
   const amount=parseNumeric(car.price),kw=parsePowerKw(car.power);
@@ -5079,13 +5142,13 @@ function catalogue(input,similar){
   choices.push({...car,difference,marketStatus:"catalogue",currentModelVerified:false,
    order:over?amount/budget:under?1+(power-kw)/power:0});
  }
- choices.sort((a,b)=>a.order-b.order||parseNumeric(a.price)-parseNumeric(b.price));
+ choices.sort((a,b)=>a.order-b.order||(pickup?parsePowerKw(b.power)-parsePowerKw(a.power):0)||parseNumeric(a.price)-parseNumeric(b.price));
  const cars=choices.filter((c,i)=>choices.findIndex(d=>d.name===c.name)===i).slice(0,3);
  if(!cars.length||cars[0].difference)return null;
  const sources=[];
  for(const c of cars){
   c.sourceIds=[];
-  for(const [title,url] of [["Model",c.officialUrl],["Cena",c.priceSource],["Technické údaje",c.tech]]){
+  for(const [title,url] of [["Model",c.officialUrl],["Cena",c.priceSource],["Technické údaje",c.tech],["Ďalšie podklady",c.equipmentUrl]]){
    if(!url)continue;
    const id="S"+(sources.length+1);
    c.sourceIds.push(id); sources.push({id,title,url});
@@ -5294,7 +5357,7 @@ export default async function handler(req, res) {
   res.setHeader?.("Cache-Control","private, no-store");
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v71" });
+    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v72" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -5306,7 +5369,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    unlimited, dailyLimit, backendVersion: "v71",
+    unlimited, dailyLimit, backendVersion: "v72",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -5326,7 +5389,8 @@ export default async function handler(req, res) {
     const input=normalizeInput(exact?{...requestBody,naturalLanguage:"Detail vozidla"}:requestBody);
     const worldBackup=world&&!exact&&!requestBody.compareCatalogues?catalogue(input,requestBody.similar===true):null;
     if(world&&!exact&&!worldBackup&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)throw new HttpError("Zadaj konkrétny model.",503,"WORLD_AI_REQUIRED");
-    const quick=!world&&requestBody.catalogue===true&&!requestBody.compareCatalogues?catalogue(input,requestBody.similar===true):null;
+    const quick=!world&&(requestBody.catalogue===true||input.filters.body==="Pickup"&&requestBody.catalogue!==false)&&!requestBody.compareCatalogues?catalogue(input,requestBody.similar===true):null;
+    state.partialPickup=!!quick && input.filters.body==="Pickup" && quick.cars.length<3;
     state.world=world;
     state.worldBackup=!!worldBackup;
     const compare=requestBody.compareCatalogues===true;
@@ -5356,7 +5420,7 @@ export default async function handler(req, res) {
     let result;
     if(worldBackup&&((offlineSearch(state)&&input.filters.budget)||(!GROQ_API_KEY&&!OPENROUTER_API_KEY))){
       result=worldBackup;
-    }else if(quick?.cars.length===3||quick&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)result=quick;
+    }else if(quick?.cars.length===3||quick&&input.filters.body==="Pickup"&&offlineSearch(state)||quick&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)result=quick;
     else {
       try {
         result=!world&&usePool?await catalogueComparison(input,state):await cachedOnline(input,state,world,exact);
@@ -5387,7 +5451,7 @@ export default async function handler(req, res) {
       refunded=(await refundSearch(token)).refunded===true;
       if(refunded&&Number.isInteger(remaining))remaining=Math.min(DAILY_LIMIT,remaining+1);
     }
-    if(result.outcome)return json(res,200,{...result,remaining,refunded,unlimited,dailyLimit,backendVersion:"v71"});
+    if(result.outcome)return json(res,200,{...result,remaining,refunded,unlimited,dailyLimit,backendVersion:"v72"});
     result={...result};
 
     if(input.filters.body==="Kabriolet" && state.openCount>=3 && !result.warning)result.warning="Údaje pochádzajú priamo od výrobcov.";
@@ -5400,7 +5464,7 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       
-      unlimited, dailyLimit, backendVersion: "v71",
+      unlimited, dailyLimit, backendVersion: "v72",
       expandedBrands:result.expanded===true,
       warning: result.warning||null,
       message:"Našli sme tri autá.",refunded
@@ -5412,7 +5476,7 @@ export default async function handler(req, res) {
       ["WEB_SEARCH_UNAVAILABLE","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","CURRENT_EU_MODELS_NOT_VERIFIED",
        "FILTER_CANDIDATES_NOT_FOUND","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","FINAL_FILTER_VALIDATION_FAILED"].includes(error.code);
     if(partial)console.info("CARMATCH AI: incomplete comparison",{code:error.code,referenceOnly,count:matches.length});
-    else console.error("CARMATCH AI v71 backend error:", {
+    else console.error("CARMATCH AI v72 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -5434,7 +5498,7 @@ export default async function handler(req, res) {
         message:referenceOnly?"Živú ponuku sa nepodarilo overiť. Zobrazené ceny sú zo staršieho cenníka. Aktuálnu cenu a dostupnosť si over u predajcu."+note:
         "Tri rôzne modely sa nepodarilo overiť. Zobrazujeme verzie s doloženou cenou. Spoľahlivosť motora sme nehodnotili."+note,
         refunded:!!refund.refunded,remaining:refund.refunded&&Number.isInteger(remaining)?Math.min(DAILY_LIMIT,remaining+1):null,
-        unlimited,dailyLimit,backendVersion:"v71"});
+        unlimited,dailyLimit,backendVersion:"v72"});
     }
     let message = "Vyhľadávanie je dočasne nedostupné. Skús to o chvíľu znova.";
     if (code==="CATALOGUE_UNAVAILABLE" || (status===422 && code==="FILTER_NOT_VERIFIED")) message=error.message;
@@ -5474,7 +5538,7 @@ export default async function handler(req, res) {
       message,
       error: message,
       code,
-      unlimited, dailyLimit, backendVersion: "v71",
+      unlimited, dailyLimit, backendVersion: "v72",
       ...(interrupted ? {searchSummary:{researched:state.researched||0,
         stopReason:code,confirmed:state.confirmed||[]}} : {}),
       ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
@@ -5487,4 +5551,4 @@ export default async function handler(req, res) {
     });
   }
 }
-// END CARMATCH AI v71
+// END CARMATCH AI v72
