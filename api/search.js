@@ -1,6 +1,6 @@
 "use strict";
 
-// CARMATCH AI v69.1. Unlimited only in test deployments.
+// CARMATCH AI v69.2. Unlimited only in test deployments.
 const DAILY_LIMIT = 5;
 const unlimited = ["preview", "development"].includes(process.env.VERCEL_ENV);
 const dailyLimit = unlimited ? null : DAILY_LIMIT;
@@ -230,17 +230,19 @@ function inferNaturalLanguageFilters(query) {
   if (avoids.length) inferred.avoid = [...new Set(avoids)].join(", ");
 
   // "Nad X kW" is treated as strictly greater than X, not greater-or-equal.
-  const powerPattern = /(?:\b(?:vykonom|vykon|power)(?:\s+(?:motora|systemu))?\s*:?\s*(nad|aspon|min(?:imalne)?\.?|od|viac ako|viac nez|>=|>|≥)?|(?:\b(nad|aspon|min(?:imalne)?\.?|od|viac ako|viac nez)|([>]=?|≥)))\s*(\d+(?:[.,]\d+)?)\s*(?:kw|kilowatts?)\b/g;
+  const powerPattern = /(?:\b(?:vykonom|vykon|power)(?:\s+(?:motora|systemu))?\s*:?\s*(nad|aspon|min(?:imalne)?\.?|od|viac ako|viac nez|>=|>|≥)?|(?:\b(nad|aspon|min(?:imalne)?\.?|od|viac ako|viac nez)|([>]=?|≥)))\s*(\d+(?:[.,]\d+)?)\s*(kw|kilowatts?|koni|konov|ps|hp|bhp)\b/g;
   for (const match of numericText.matchAll(powerPattern)) {
     const before = numericText.slice(0,match.index).split(/[,;!?]/).pop();
     const after = numericText.slice(match.index + match[0].length);
     if (/(?:nabij\w*|charging|charger|\bdc|\bac)(?:\s+\w+){0,2}\s*:?\s*$/.test(before) &&
         !/motora|systemu/.test(match[0])) continue;
     if (/^\s*(?:dc\b|ac\b|nabij\w*|charging)/.test(after)) continue;
-    const amount = Number(match[4].replace(",", "."));
+    const factor = /^(hp|bhp)$/.test(match[5]) ? 0.745699872 :
+      /^(koni|konov|ps)$/.test(match[5]) ? 0.73549875 : 1;
+    const amount = Number(match[4].replace(",", ".")) * factor;
     const strict = /^(?:nad|viac ako|viac nez|>)$/.test(match[1] || match[2] || match[3] || "");
     if (amount > 0) {
-      inferred.power = strict ? Number((amount + 0.01).toFixed(2)) : amount;
+      inferred.power = strict ? (Math.floor(amount*100+1e-8)+1)/100 : Math.ceil(amount*100-1e-8)/100;
       break;
     }
   }
@@ -840,7 +842,7 @@ function assignSourceIds(sources, start = 1, max = MAX_SOURCES_PER_CAR) {
     liveSaleEvidence: source.liveSaleEvidence === true,
     liveUnavailable: source.liveUnavailable === true,
     documentRow: source.documentRow,
-    liveModelCardEvidence: source.liveModelCardEvidence === true
+    liveModelCardEvidence: source.liveModelCardEvidence === true, liveBodyEvidence:source.liveBodyEvidence===true
   }));
 }
 
@@ -1270,6 +1272,7 @@ function canonicalizeCurrentModelName(brand, value) {
   const model = cleanString(value, 110);
   const brandKey = normalized(brand);
   const modelKey = normalized(model);
+  if (brandKey==="mini" && /^(mini )?cooper( (c|s|jcw))? (convertible|cabrio|cabriolet)$/.test(modelKey))return "Cooper Cabrio";
   if (brandKey === "opel" && ["zafira e life", "zafira life electric", "zafira e life electric"].includes(modelKey)) {
     return "Zafira Electric";
   }
@@ -1402,6 +1405,8 @@ async function fromManufacturer(c,state){
   const matches=links.filter(l=>modelMatchesText(c.model,new URL(l.url).pathname))
     .sort((a,b)=>Number(modelMatchesText(c.model,b.label))-Number(modelMatchesText(c.model,a.label))||a.url.length-b.url.length)
     .slice(0,3);
+  if(!matches.length&&brandKey(c.brand)==="mazda"&&normalized(c.model)==="mx 5")
+    matches.push({url:"https://www.mazda.sk/modely/mazda-mx-5/",label:"MX-5"});
   const pages=await mapWithConcurrency(matches,2,async l=>{
     const verified=await verifyOfficialPage(c,{url:l.url,title:c.brand+" "+l.label,snippet:"",directory:true},state);
     return verified?.liveVerified && !verified.liveUnavailable?verified:null;
@@ -1880,12 +1885,12 @@ const hyLists="https://www.hyundai.com/sk/sk/cenniky-a-katalogy.html";
 function requireFact(condition,reason) {
   if (!condition) throw Error(reason);
 }
-function datedList(text) {
+function datedList(text,maxDays=180) {
   const m=text.match(/platný od (\d{1,2})\.\s*(\d{1,2})\.\s*(20\d\d)/i);
   requireFact(m,"missing effective date");
   const date=Date.UTC(+m[3],+m[2]-1,+m[1]);
   const age=Date.now()-date;
-  requireFact(age>=0 && age<180*86400000 && new Date(date).getUTCDate()===+m[1],"effective date outside window");
+  requireFact(age>=0 && age<maxDays*86400000 && new Date(date).getUTCMonth()===+m[2]-1 && new Date(date).getUTCDate()===+m[1],"effective date outside window");
 }
 async function readList(url,state){
   const bytes=await catalogueBytes(url,state,9000000,true);
@@ -2426,7 +2431,8 @@ async function checkPage(candidate, source, state = null) {
       liveVerified,
       liveSaleEvidence,
       liveUnavailable,
-      liveModelCardEvidence
+      liveModelCardEvidence,
+      liveBodyEvidence:[heading,pageTitle,new URL(url).pathname].some(v=>modelMatchesText(candidate.model,v)&&openBody.test(normalized(v)))
     };
   } catch (error) {
     if (error?.code === "REQUEST_TIME_BUDGET_EXHAUSTED") throw error;
@@ -4097,11 +4103,11 @@ const openPages={
 const openBody=/\b(?:kabriolet\w*|cabriolet\w*|cabrio|kabrio|convertible|roadster\w*)\b/;
 function openRequest(input){
   if(!openBody.test(normalized(input.filters.body))||input.filters.style)return false;
-  if(/\b(?:do|max|najviac)\s*\d+(?:[.,]\d+)?\s*kw\b/i.test(input.naturalLanguage))return false;
+  if(/\b(?:do|max|najviac)\s*\d+(?:[.,]\d+)?\s*(?:kw|koni|konov|ps|hp|bhp)\b/i.test(input.naturalLanguage))return false;
   // Do not discard additional requests such as a hard top or a V8.
-  const text=normalized(input.naturalLanguage).replace(/(\d)(kw|k|eur)\b/g,"$1 $2");
-  return !text || text.split(" ").every(w=>/^(?:chcem|hladam|najdi|mi|auto|nove|novy|sportovy|sportove|kabriolet|kabrio|cabrio|cabriolet|convertible|na|vikend|vikendy|s|a|vykon|vykonom|nad|viac|ako|aspon|minimalne|od|kvalitnym|motorom|kvalitny|motor|kw|do|k|eur|tisic|\d+)$/.test(w))
-    && (!/\bkw\b/.test(text)||!!input.filters.power)
+  const text=normalized(input.naturalLanguage).replace(/(\d)(kw|koni|konov|ps|hp|bhp|k|eur)\b/g,"$1 $2");
+  return !text || text.split(" ").every(w=>/^(?:chcem|hladam|najdi|mi|auto|nove|novy|sportovy|sportove|kabriolet|kabrio|cabrio|cabriolet|convertible|na|vikend|vikendy|s|a|vykon|vykonom|nad|viac|ako|aspon|minimalne|od|kvalitnym|motorom|kvalitny|motor|kw|koni|konov|ps|hp|bhp|do|k|eur|tisic|\d+)$/.test(w))
+    && (!/\b(?:kw|koni|konov|ps|hp|bhp)\b/.test(text)||!!input.filters.power)
     && (!/\bdo\b/.test(text)||!!input.filters.budget)
     && !/[<>≤≥]/.test(input.naturalLanguage);
 }
@@ -4115,14 +4121,20 @@ function openRow(key,text,extra="",pdf=""){
     requireFact(/MINI Cooper Cabrio/i.test(text)&&/Konfigurovať/i.test(text),"MINI offer");
     const list=extra.replace(/\s+/g," ");
     requireFact(/MINI COOPER CABRIO/i.test(list)&&/Cena vrátane DPH/i.test(list)&&/kW\s*\(k\)/i.test(list),"MINI header");
-    datedList(list.replace(/Cenník platí od/i,"platný od"));
-    const rows=[...list.matchAll(/MINI Cooper JCW\s*\(AT\)\s*4\s*1[. ]?998\s+(\d{3})\s*\((\d{3})\)\s+(\d[,.]\d)\s+\d{3}\s+(\d{2}[. ]\d{3},00)/gi)];
-    requireFact(rows.length===1,"MINI row");
-    const [,kw,ps,wltp,price]=rows[0];
-    requireFact(Math.abs(+kw-ps*0.73549875)<1&&parsePriceNumber(price)>10000&&text.match(/Max\. výkon\s+\d+\s*[-–]\s*(\d+)\s*kW/i)?.[1]===kw,"MINI power mismatch");
-    return {brand:"MINI",model:"Cooper Cabrio",trim:"JCW",engine:"JCW, 1 998 cm³",power:kw+" kW",
-      transmission:"Automatická",price:parsePriceNumber(price)+" €",priceSource:pdf,
-      consumptionWltp:/WLTP/.test(list)?wltp+" l/100 km":null};
+    // Only the list linked by the live F67 page. An explicit expiry overrides the age limit.
+    datedList(list.replace(/Cenník platí od/i,"platný od"),365);
+    const expiry=list.match(/(?:platí|platný)(?: od [0-9. ]+)? do (\d{1,2})\.\s*(\d{1,2})\.\s*(20\d\d)/i);
+    if(expiry)requireFact(Date.now()<Date.UTC(+expiry[3],+expiry[2]-1,+expiry[1]+1),"expired list");
+    const range=text.match(/Max\.\s*výkon\s*(\d+)\s*[-–—]\s*(\d+)\s*kW/i);
+    const rows=[...list.matchAll(/MINI Cooper (JCW|C|S)\s*\(AT\)\s*4\s*1[. ]?998\s+(\d{3})\s*\((\d{3})\)\s+(\d[,.]\d)\s+\d{3}\s+(\d{2}[. ]\d{3},00)/gi)];
+    requireFact(range&&rows.length&&new Set(rows.map(r=>r[1].toUpperCase())).size===rows.length,"MINI rows");
+    const variants=rows.map(([,trim,kw,ps,wltp,price])=>{
+      const amount=parsePriceNumber(price);
+      requireFact(Math.abs(+kw-ps*0.73549875)<1&&amount>10000&&+range[1]<=+kw&&+kw<=+range[2],"MINI power or price");
+      return {trim,engine:trim+", 1 998 cm³",power:kw+" kW",ps:+ps,price:amount+" €",
+        consumptionWltp:/WLTP/.test(list)?wltp+" l/100 km":null};
+    }).sort((a,b)=>parseNumeric(a.price)-parseNumeric(b.price));
+    return {brand:"MINI",model:"Cooper Cabrio",transmission:"Automatická",priceSource:pdf,...variants[0],variants};
   }
   if(key==="porsche"){
     const rows=[...text.matchAll(/\b911 Carrera Cabriolet\s+Od\s+(\d{3} ?\d{3},00)\s*€\s+(20\d\d)\s+Benzín\s+Zadný pohon\s+PDK\s*\(automatická prevodovka\)\s+Zrýchlenie 0\s*[-–]\s*100 km\/h\s+(\d[.,]\d)\s*s\s+Výkon \(kW\)\s*\/\s*Výkon \(PS\)\s+(\d{3})\s*kW\s*\/\s*(\d{3})\s*PS\s+Najvyššia rýchlosť\s+(\d{3})\s*km\/h/gi)];
@@ -4188,11 +4200,25 @@ async function openEntries(input,state,prepared){
       console.info("CARMATCH AI: convertible source skipped",{key:ids[i],reason:cleanString(r.reason?.message,70)});
       continue;
     }
-    const e=r.value;
+    let e=r.value;
+    if(e.car.variants){
+      const variants=e.car.variants.filter(v=>{
+        try{validateFilters([{...e.car,...v}],f);return true;}
+        catch(err){if(err.code==="FILTER_NOT_VERIFIED")return false;throw err;}
+      });
+      if(!variants.length)continue;
+      const car={...e.car,...variants[0],variants};
+      car.reason="Najlacnejšia z overených verzií spĺňajúcich filtre.";
+      e={...e,car,sources:e.sources.map(s=>s.url===car.priceSource?
+        {...s,snippet:[car.name,car.trim,car.power,car.price].join(" | ")}:s)};
+    }
     try{validateFilters([e.car],f);}catch(error){if(error.code==="FILTER_NOT_VERIFIED")continue;throw error;}
     const name=normalized(e.car.name);
     if(!seen.has(name)){result.push(e);seen.add(name);}
   }
+  state.openMatches=result.filter(({car})=>car.currentModelVerified&&car.priceSource&&car.officialUrl&&parseNumeric(car.price)>0)
+    .map(({car})=>({name:car.name,officialUrl:car.officialUrl,priceSource:car.priceSource,
+      variants:(car.variants||[car]).map(({trim,power,price,ps})=>({trim,power,price,ps}))}));
   state.openCount=result.length;
   console.info("CARMATCH AI: verified convertible offers",{verified:result.length});
   return result.slice(0,3);
@@ -4368,7 +4394,12 @@ async function buildCars(input, state, prepared=[]) {
       const research = await collectModelSources(toResearch, (generalSources?.length||0) + 1, state);
       for (let index = 0; index < toResearch.length; index++) {
         const candidate = toResearch[index];
-        const rows = research.perCar[index] || [];
+        const candidateRows = research.perCar[index] || [];
+        const rows=input.filters.body==="Kabriolet" ? candidateRows.filter(s=>s.liveBodyEvidence===true) : candidateRows;
+        if(input.filters.body==="Kabriolet"&&!rows.length){
+          addRejected(candidate,"convertible_body_not_verified");
+          continue;
+        }
         const key = normalized(`${candidate.brand} ${candidate.model}`);
 
         if (hasCurrentSlovakEvidence(candidate, rows)) {
@@ -4686,7 +4717,7 @@ async function buildCars(input, state, prepared=[]) {
 export default async function handler(req, res) {
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v69.1" });
+    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v69.2" });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -4698,7 +4729,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   console.info("CARMATCH AI: runtime configuration", {
-    unlimited, dailyLimit, backendVersion: "v69.1",
+    unlimited, dailyLimit, backendVersion: "v69.2",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -4711,6 +4742,7 @@ export default async function handler(req, res) {
   const state = createSearchState();
   try {
     const requestBody=parseBody(req.body);
+    state.acceptSummary=requestBody.acceptSummary===true;
     const input = normalizeInput(requestBody);
     const compare=requestBody.compareCatalogues===true;
     const usePool=compare || (!input.filters.brandOrigin&&!input.filters.brand&&simpleCatalogueRequest(input));
@@ -4748,13 +4780,13 @@ export default async function handler(req, res) {
       sources: result.sources,
       remaining,
       
-      unlimited, dailyLimit, backendVersion: "v69.1",
+      unlimited, dailyLimit, backendVersion: "v69.2",
       expandedBrands:result.expanded===true,
       warning: result.warning||null,
       message: "Vybrali sme tri vozidlá s overiteľnou aktuálnou európskou ponukou. Technické údaje, ceny a fotografie sa zobrazujú iba pri dostatočnej zhode so zdrojmi; neoverené údaje sú výslovne označené."
     });
   } catch (error) {
-    console.error("CARMATCH AI v69.1 backend error:", {
+    console.error("CARMATCH AI v69.2 backend error:", {
       message: cleanString(error?.message, 700),
       code: error?.code || "BACKEND_ERROR",
       statusCode: Number(error?.statusCode) || 500,
@@ -4770,6 +4802,14 @@ export default async function handler(req, res) {
     const status = error instanceof HttpError ? error.statusCode : 500;
     const code = error instanceof HttpError ? error.code : "BACKEND_ERROR";
     const verification = ["CURRENT_EU_MODELS_NOT_VERIFIED","FILTER_CANDIDATES_NOT_FOUND","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED","FINAL_FILTER_VALIDATION_FAILED"].includes(code);
+    if(state.acceptSummary && state.openMatches?.length>0 && state.openMatches.length<3 &&
+       (verification||["WEB_SEARCH_UNAVAILABLE","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED"].includes(code))){
+      const note=unlimited?"":refund.refunded?" Pokus sme ti vrátili.":" Vrátenie pokusu sa nepodarilo potvrdiť.";
+      return json(res,200,{outcome:"incomplete",code:"INSUFFICIENT_VERIFIED_MODELS",matches:state.openMatches,
+        message:"Tri rôzne modely sa nepodarilo overiť. Zobrazujeme verzie s doloženou cenou. Spoľahlivosť motora sme nehodnotili."+note,
+        refunded:!!refund.refunded,remaining:refund.refunded&&Number.isInteger(remaining)?Math.min(DAILY_LIMIT,remaining+1):null,
+        unlimited,dailyLimit,backendVersion:"v69.2"});
+    }
     let message = "Vyhľadávanie je dočasne nedostupné. Skús to o chvíľu znova.";
     if (code==="CATALOGUE_UNAVAILABLE" || (status===422 && code==="FILTER_NOT_VERIFIED")) message=error.message;
     else if (status === 400 || status === 429) message = cleanString(error.message, 300);
@@ -4806,7 +4846,7 @@ export default async function handler(req, res) {
       message,
       error: message,
       code,
-      unlimited, dailyLimit, backendVersion: "v69.1",
+      unlimited, dailyLimit, backendVersion: "v69.2",
       ...(interrupted ? {searchSummary:{researched:state.researched||0,
         stopReason:code,confirmed:state.confirmed||[]}} : {}),
       ...(code==="FILTER_CANDIDATES_NOT_FOUND" ? {
@@ -4819,4 +4859,4 @@ export default async function handler(req, res) {
     });
   }
 }
-// END CARMATCH AI v69.1
+// END CARMATCH AI v69.2
