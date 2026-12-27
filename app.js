@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v72
+// CARMATCH AI v73
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -53,7 +53,7 @@
     for (const id of ["budget","seats","power","trunk","year"]) {
       if ($(id).value !== "") filters[id] = $(id).valueAsNumber;
     }
-    for (const id of ["drive","fuel","body","style","avoidBrands","transmission"]) {
+    for (const id of ["brand","model","drive","fuel","body","style","avoidBrands","transmission"]) {
       const value = $(id)?.value.trim()||"";
       if (value) filters[id === "avoidBrands" ? "avoid" : id] = value;
     }
@@ -106,13 +106,15 @@
         const fallback = response.status === 504 ? "Overovanie trvalo príliš dlho." : "Vyhľadávanie je dočasne nedostupné.";
         if(Number.isInteger(data?.remaining))usage(data.remaining,data.dailyLimit);
         if(data?.code==="DAILY_LIMIT_REACHED")throw failure("Denný limit si vyčerpal. Skús to zajtra.");
+        if(response.status===401)throw failure("Obnov stránku a prihlás sa znova.");
+        if(data?.code==="WEB_SEARCH_UNAVAILABLE")throw failure("V katalógu sme nenašli zhodu. Ďalšie zdroje sú dočasne nedostupné.");
         if(response.status===400)throw failure("Skontroluj zadanie a filtre.");
-        if(response.status===422||/^(FILTER_|CURRENT_|FINAL_FILTER)/.test(data?.code))throw failure("Skús menej filtrov alebo presnejší názov modelu.");
+        if(response.status===422||/^(FILTER_|CURRENT_|FINAL_FILTER)/.test(data?.code))throw failure("V ponuke sme nenašli zhodu. Skús upraviť filtre.");
         throw failure(fallback);
       }
       const cars=data?.cars;
       if(!Array.isArray(cars)||!cars.length||cars.length>3||
-        (data.outcome!=="catalogue"&&cars.length!==3)||
+        (!["catalogue","verified"].includes(data.outcome)&&cars.length!==3)||
         cars.some(c=>!c?.brand||!c.model||!(c.currentModelVerified===true||c.marketStatus===data.outcome&&data.outcome==="catalogue")||
          !c.sourceIds?.some(id=>data.sources?.some(s=>s.id===id&&secure(s.url))))||
         new Set(cars.map(c=>(c.brand+c.model).toLowerCase().replace(/\s/g,""))).size!==cars.length)
@@ -169,6 +171,15 @@
       img.onerror = next;
       img.onload = () => {
         if(img.naturalWidth<280 || img.naturalHeight<140)return next();
+        const ratio=img.naturalWidth/img.naturalHeight;
+        const id=Number(item.href.match(/^\/photos\/(\d+)\.webp$/)?.[1]);
+        if(ratio>1.92)img.style.objectFit="contain";
+        if(ratio<1.1){
+          // Portrait cover photographs from the price lists have a lower focal point.
+          img.style.objectPosition="center "+(id>=80&&id<=101?"73%":id>=102&&id<=122?"61%":"56%");
+        }
+        if(id>=43&&id<=47||id===51||id>=59&&id<=64)wrap.style.background="#000";
+        if(id>=123&&id<=128||id>=48&&id<=58&&id!==51)wrap.style.background="linear-gradient(#e4e9ef,#fbfcfd 70%,#bec8d5)";
         const title=item.illustration?"Ilustračná fotografia":"Zdroj fotografie";
         link(actions,item.source,title,"card-action card-action-soft");
         if(item.illustration)img.alt=name+" – ilustračná fotografia, výbava sa môže líšiť";
@@ -202,7 +213,8 @@
     return Number.isFinite(amount) ? (match[1] || "") + number(amount) + " €" : value;
   }
 
-  function card(c,i,sources){
+  const displayDate=s=>/^\d{4}-\d\d-\d\d$/.test(s)?new Date(s).toLocaleDateString("sk-SK",{timeZone:"UTC"}):"";
+  function card(c,i,sources,mixed){
     const a=node("article"),name=c.brand+" "+c.model;
     const frame=node("div","photo"),body=node("div","body"),links=node("div","links");
     a.append(frame,body);
@@ -215,23 +227,24 @@
     if(sub.length)body.append(node("small","",sub.join(" · ")));
     const amount=price(c.price)||(/^\d+ (USD|GBP|JPY|CAD|AUD|CNY|INR|KRW|CHF|£)$/.test(c.price)?number(parseInt(c.price))+" "+c.price.split(" ")[1]:null);
     if(amount)body.append(node("div","price",amount));
-    if(c.priceNote)body.append(node("small","",c.priceNote));
+    if(mixed&&displayDate(c.asOf))body.append(node("small","","Cenník k "+displayDate(c.asOf)));
+
     const grid=(parent,fields)=>{
       const dl=node("dl");
       for(const [k,v] of fields)if(known(v))dl.append(node("dt","",k),node("dd","",v));
       if(dl.childElementCount)parent.append(dl);
     };
-    grid(body,[[c.powerType?"Výkon systému":"Výkon",c.ps?c.power+" / "+c.ps+" k":power(c.power)],["Motor",c.engine],["Palivo",c.fuel],
+    grid(body,[[c.powerType?"Výkon systému":"Výkon",c.ps?c.power+" / "+c.ps+" k":power(c.power)],["Motor",c.engine?.replace(/(\d) (\d{3}) cm³/g,"$1 $2 cm³")],["Palivo",c.fuel],
       ["Prevodovka",c.transmission],["Pohon",({FWD:"Predný",RWD:"Zadný",AWD:"4×4","4x4":"4×4","4x2":"4×2"})[c.drivetrain]||c.drivetrain],
       ["Počet miest",c.seats],[c.trunkLabel||"Kufor",unit(c.trunkLiters," l")],["Spotreba WLTP",c.consumptionWltp],["Dojazd WLTP",unit(c.rangeKm," km")]]);
     if(c.comfort)body.append(node("p","",c.comfort));
     const d=node("details");
     d.append(node("summary","","Ďalšie údaje"));
-    grid(d,[["Dĺžka",unit(c.lengthMm," mm")],["Šírka",unit(c.widthMm," mm")],["Výška",unit(c.heightMm," mm")],["Hmotnosť",unit(c.weightKg," kg")],["Výroba",c.production],["Rázvor",unit(c.wheelbaseMm," mm")],["Krútiaci moment",unit(c.torqueNm," Nm")],
+    grid(d,[["Dĺžka",unit(c.lengthMm," mm")],["Šírka",unit(c.widthMm," mm")],["Výška",unit(c.heightMm," mm")],["Hmotnosť",unit(c.weightKg," kg")],["Počet valcov",c.cylinders],["Výroba",c.production],["Rázvor",unit(c.wheelbaseMm," mm")],["Krútiaci moment",unit(c.torqueNm," Nm")],
       ["0 – 100 km/h",unit(c.sprint," s")],["Najvyššia rýchlosť",unit(c.maxKmh," km/h")],["Emisie CO₂",unit(c.co2," g/km")],
       ["Nádrž",unit(c.tankL," l")],["Brzdený príves",unit(c.towKg," kg")],["Po sklopení sedadiel",unit(c.foldedL," l")],
       ["Kufor verzie so 6 alebo 7 miestami",unit(c.catalogueBootLiters," l")]]);
-    for(const text of [c.trunkNote,c.maintenance])if(known(text))d.append(node("p","",text));
+    for(const text of [c.priceNote,c.trunkNote,c.maintenance])if(known(text))d.append(node("p","",text));
     if(d.childElementCount>1)body.append(d);
     const urls=new Set();
     function add(url,text){if(url&&!urls.has(url)){link(links,url,text);urls.add(url)}}
@@ -263,7 +276,7 @@
 
     status("Hľadám…");
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(),280000);
+    const timer = setTimeout(() => controller.abort(),115000);
     const notice = setTimeout(() => status("Prechádzam ďalšie zdroje…"),15000);
     try {
       const timeout = new Promise((_,reject) => controller.signal.addEventListener("abort",
@@ -275,10 +288,11 @@
         return;
       }
       const sources=new Map(data.sources.map(s=>[s.id,s]));
-      results.replaceChildren(...data.cars.map((c,i)=>card(c,i,sources)));
+      results.replaceChildren(...data.cars.map((c,i)=>card(c,i,sources,!data.snapshot)));
       usage(data.remaining,data.dailyLimit);
-      $("resultsTitle").textContent=data.cars.length===3?"Tvoje porovnanie":"Dostupné modely";
-      $("resultNotice").textContent=data.outcome==="catalogue"?"Slovenský katalóg k 27. 12. 2026 · Ilustračné fotografie":
+      $("resultsTitle").textContent=data.cars.length===1?"Vybraný model":data.exactCount<data.cars.length?"Zhody a alternatívy":"Tvoje porovnanie";
+      $("resultNotice").textContent=data.outcome==="catalogue"?
+        (data.archive?"Archív cien":"Slovenský katalóg")+(displayDate(data.snapshot)?" k "+displayDate(data.snapshot):"")+" · Ilustračné fotografie":
         "Slovenská ponuka";
       status("");
       section.hidden=false;
