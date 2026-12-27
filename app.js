@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v28 • API v69.0
+// CARMATCH AI v29 • API v69.2
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -94,7 +94,7 @@
       const response = await fetch(endpoint, {
         method: "POST", cache: "no-store", signal,
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-        body: JSON.stringify(input)
+        body: JSON.stringify({...input,acceptSummary:true})
       });
       const raw = await response.text();
       let data;
@@ -109,6 +109,10 @@
         if (data?.refunded && Number.isInteger(data.remaining)) usage(data.remaining,data.dailyLimit);
         throw err;
       }
+      if(data?.outcome==="incomplete" && data.code==="INSUFFICIENT_VERIFIED_MODELS" &&
+         Array.isArray(data.matches)&&[1,2].includes(data.matches.length)&&data.matches.every(m=>
+          m?.name&&secure(m.priceSource)&&secure(m.officialUrl)&&Array.isArray(m.variants)&&m.variants.length&&
+          m.variants.every(v=>price(v?.price)&&power(v?.power))))return data;
       if (!Array.isArray(data?.cars) || data.cars.length !== 3 ||
           data.cars.some(car => !car?.brand || !car.model || car.currentModelVerified!==true || !car.sourceIds?.length || !car.sourceIds.some(id=>data.sources?.some(s=>s.id===id&&secure(s.url)))) ||
           new Set(data.cars.map(car => (car.brand+" "+car.model).toLowerCase().trim().replace(/\s+/g," "))).size!==3) {
@@ -323,6 +327,29 @@
       if (JSON.stringify(payload())!==submitted) {
         usage(data.remaining,data.dailyLimit);
         status("Zadanie sa zmenilo počas overovania. Spusti nové vyhľadávanie.", "error");
+        return;
+      }
+      if(data.outcome==="incomplete"){
+        results.replaceChildren(...data.matches.map(m=>{
+          const article=node("article","carmatch-car-card"),body=node("div","card-body");
+          article.append(body);
+          body.append(node("h3","card-title",m.name));
+          for(const v of m.variants)body.append(node("div","card-reason",
+            [v.trim,power(v.power),price(v.price)].filter(Boolean).join(" · ")));
+          const actions=node("div","card-actions");
+          link(actions,m.priceSource,"Oficiálna cena","card-action card-action-dark");
+          link(actions,m.officialUrl,"Výrobca","card-action card-action-soft");
+          body.append(actions);
+          return article;
+        }));
+        usage(data.remaining,data.dailyLimit);
+        $("resultsCount").textContent=data.matches.length+" z 3";
+        $("resultsTitle").textContent="Overené verzie";
+        const box=$("resultNotice");
+        if(box){box.hidden=false;box.textContent=data.message;}
+        section.hidden=false;
+        status(data.message);
+        section.scrollIntoView({behavior:"smooth",block:"start"});
         return;
       }
       const sources = new Map((data.sources || []).map(s => [s.id,s]));
