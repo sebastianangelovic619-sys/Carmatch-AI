@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v74.1
+// CARMATCH AI v76
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -31,6 +31,7 @@
     count();
   }
   function clearResults() {
+    stopPhotos();
     pages = [];
     pageNumber = -1;
     lastInput = "";
@@ -248,49 +249,224 @@
     parent.append(a);
   }
 
-  // Keep the source paired with the image that actually loads.
-  function photo(car, wrap, actions, name) {
-    const choices = [], seen = new Set();
-    for (const item of car.imageCandidates || car.images || []) {
-      const href=/^\/photos\/\d+\.webp$/.test(item?.url)?item.url:secure(item?.url),source=secure(item?.source);
-      if(!href || !source || seen.has(href) || choices.length>=8)continue;
-      if(!(item.illustration || item.modelYearMatched || item.generationMatched || item.officialCurrentModel || item.recentCurrentYear)) continue;
-      choices.push({...item,href,source});
-      seen.add(href);
+  // A body-type drawing is the last resort for an external model with
+  // no usable photograph. Only fixed paths go into the illustration.
+  const bodyLines = {
+    suv:["M60 132L81 85Q84 81 95 81L226 81Q243 81 292 130","M89 91H218Q238 91 276 129H79Z",155],
+    mpv:["M58 132L72 86Q74 81 85 81H211Q232 81 291 130","M82 91H210Q227 91 273 129H73Z",144],
+    kombi:["M55 132L83 97Q87 93 105 93H223Q240 93 295 130","M94 101H220Q236 101 277 129H76Z",157],
+    hatchback:["M60 132L86 95Q93 90 108 90H217Q234 90 298 130","M98 99H211Q230 99 278 129H82Z",152],
+    sedan:["M62 132L113 120Q151 91 176 91H225Q244 91 298 130","M119 129Q152 100 177 100H220Q237 100 281 129Z",195],
+    liftback:["M57 132Q89 118 131 103Q149 95 168 95H220Q245 95 298 130","M108 129Q146 104 168 104H220Q239 104 281 129Z",189],
+    kupe:["M52 132Q89 121 132 107Q166 94 204 98Q244 98 300 130","M122 129Q162 104 206 106Q233 106 282 129Z",203],
+    kabriolet:["M61 132L90 122H225L210 99L221 99L299 130","M229 109L273 126H239Z",0],
+    pickup:["M58 132V121H142L144 84Q145 81 151 81H231Q240 81 294 130","M155 91H227Q238 91 277 129H155Z",201]
+  };
+  function showDrawing(car,frame){
+    const type=norm(cleanText(car.body));
+    const knownType=Object.hasOwn(bodyLines,type);
+    const [roof,glass,pillar]=bodyLines[knownType?type:"sedan"];
+    const caption=knownType?"Ilustrácia karosérie":"Ilustrácia vozidla";
+    const wheel=x=>`<g transform="translate(${x} 165)">
+      <circle r="26" fill="#0c1722" stroke="#77a6c8" stroke-width="2"/>
+      <circle r="16" fill="#16293a" stroke="#ceeafb" stroke-width="2"/>
+      <path d="M0 -15V15M-15 0H15M-11 -11L11 11M-11 11L11 -11" stroke="#6892b0" stroke-width="2"/>
+      <circle r="5" fill="#c6eaff"/></g>`;
+    // All interpolated SVG values are constants selected above.
+    const picture=node("div","body-drawing");
+    Object.assign(picture.style,{width:"100%",height:"100%",background:"radial-gradient(ellipse at 50% 49%, #254864, #0b1826 86%)"});
+    picture.innerHTML=`<svg viewBox="0 0 412 250" width="100%" height="100%" role="img" aria-label="${caption}">
+      <ellipse cx="211" cy="188" rx="177" ry="8" fill="#061321" opacity=".6"/>
+      <path d="${roof}L343 136Q365 139 371 151L374 166L368 173H48L37 166L39 143Q40 135 60 132Z"
+        fill="#6095b5" stroke="#c0ebff" stroke-width="2" stroke-linejoin="round"/>
+      <path d="${glass}" fill="#12283d" stroke="#c0ebff" stroke-width="1.5"/>
+      ${pillar?'<path d="M'+pillar+' 91L'+(pillar-6)+' 130" stroke="#6095b5" stroke-width="6"/>':""}
+      <path d="M45 142Q235 149 361 141L337 147L55 149Z" fill="#b9e8ff"/>
+      <path d="M45 163H368L366 172H48Z" fill="#284c66"/>
+      <path d="M41 143L65 146L57 151H40Z" fill="#ff9991"/>
+      <path d="M365 145L339 147L349 152H369Z" fill="#f3fdff"/>
+      ${wheel(102)}${wheel(307)}
+      <text x="206" y="226" font-size="14" font-family="system-ui, sans-serif" text-anchor="middle" fill="#c2dbed">${caption}</text></svg>`;
+    frame.replaceChildren(picture);
+  }
+
+  // Only for broken off-site listing pictures. No form text, login headers,
+  // listing URL or user identifier is sent to Commons.
+  async function listingBackup(car,signal) {
+    if(!car.stock||car.generation||!Number.isInteger(car.modelYear))return [];
+    const key=s=>norm(s).replace(/[^a-z0-9+]+/g," ").trim();
+    const make=key(car.brand), model=key(car.model);
+    if(!make||!model||make.length>40||model.length>65)return [];
+    const url=new URL("https://commons.wikimedia.org/w/api.php");
+    url.search=new URLSearchParams({action:"query",format:"json",generator:"search",gsrnamespace:"6",
+      gsrsearch:make+" "+model+" "+car.modelYear,gsrlimit:"16",prop:"imageinfo",
+      iiprop:"url|mime",iiurlwidth:"960",origin:"*"});
+    const res=await fetch(url,{signal,credentials:"omit",referrerPolicy:"no-referrer",redirect:"error"});
+    if(!res.ok)return [];
+    const rows=Object.values((await res.json())?.query?.pages||{});
+    const bodyTags={kabriolet:"cabriolet|cabrio|convertible|roadster",kombi:"touring|wagon|estate|kombi|combi|avant|sportswagon",
+      kupe:"coupe|kupe",sedan:"sedan|saloon|limuzina",hatchback:"hatchback",liftback:"liftback|fastback",
+      suv:"suv|crossover",pickup:"pickup|pick up",mpv:"mpv|minivan"};
+    const body=norm(cleanText(car.body));
+    const cars=[];
+    for(const page of rows){
+      const title=key(cleanText(page?.title).replace(/^File:/i,""));
+      const details=page?.imageinfo?.[0];
+      if(!/^image\/(?:jpeg|png|webp)$/.test(details?.mime))continue;
+      if(/\b(?:logo|detail|interior|cockpit|dashboard|seats|wheel|engine|badge|modell|scale|toy|crash|render|concept|rally|prototype|spyshot|facelift comparison)\b/.test(title))continue;
+      const years=title.match(/\b(?:19|20)\d{2}\b/g)||[];
+      if(!years.length||years.some(y=>Number(y)!==car.modelYear))continue;
+      if(!(" "+title+" ").includes(" "+make+" "+model+" "))continue;
+      const tags=Object.keys(bodyTags).filter(k=>new RegExp("\\b(?:"+bodyTags[k]+")\\b").test(title));
+      if(tags.some(k=>k!==body)||(["kupe","kabriolet","kombi","sedan","hatchback","liftback"].includes(body)&&!tags.includes(body)))continue;
+      // Do not match a derivative such as Yaris Cross to a plain Yaris.
+      const suffix=(" "+title+" ").split(" "+make+" "+model+" ")[1];
+      if(!/^(?:\d|front\b|rear\b|side\b|suv\b|sedan\b|hatchback\b|cabriolet\b|kombi\b|coupe\b|jpg\b|jpeg\b|png\b|webp\b)/.test(suffix))continue;
+      const href=secure(details.thumburl||details.url), source=secure(details.descriptionurl);
+      if(!href.startsWith("https://upload.wikimedia.org/")||!source.startsWith("https://commons.wikimedia.org/wiki/File:"))continue;
+      cars.push({url:href,source,illustration:true});
+      if(cars.length===2)break;
     }
-    const primary=secure(car.image || car.imageUrl);
-    if(!choices.length && primary && secure(car.photoSource) && car.photoStatus!=="unavailable")
-      choices.push({href:primary,source:car.photoSource,illustration:true});
-    function next() {
-      const item = choices.shift();
-      if (!item) {
-        wrap.hidden=true;
+    return cars;
+  }
+
+  // Stop retries from the previous page when a user changes a search.
+  const photoJobs=new Set();
+  function stopPhotos(){
+    for(const cancel of photoJobs)cancel();
+    photoJobs.clear();
+  }
+  function photo(car, wrap, actions, name) {
+    Object.assign(wrap.style,{aspectRatio:"1.65",overflow:"hidden",width:"100%"});
+    const choices=[], seen=new Set();
+    const endpoint=new URL(config.apiEndpoint||"/api/search",location.href);
+    const localPath=/^\/photos\/(0|[1-9]\d{0,3})\.webp$/;
+    function add(item) {
+      const match=localPath.exec(item?.url);
+      const href=match?item.url:secure(item?.url);
+      const source=secure(item?.source);
+      if(!href||!source||seen.has(href))return;
+      if(!(match||item.illustration||item.modelYearMatched||item.generationMatched||
+           item.officialCurrentModel||item.recentCurrentYear))return;
+      seen.add(href);
+      choices.push({...item,href,source,id:match?Number(match[1]):null});
+    }
+    for(const list of [car.imageCandidates,car.images]){
+      if(Array.isArray(list))for(const item of list.slice(0,8))add(item);
+    }
+    for(const url of [car.image,car.imageUrl]){
+      if(car.photoStatus!=="unavailable"||localPath.test(url))
+        add({url,source:car.photoSource,illustration:true});
+    }
+    // A thumbnail can only stand in for its own full-size image.
+    const preview=car.photoPreview;
+    const local=choices.find(item=>item.id!==null);
+    if(local){
+      const backup=new URL(endpoint);
+      backup.search="?photo="+local.id+"&v=76";
+      // After a failed first choice prefer the same model from this site.
+      if(choices[0]!==local){
+        choices.splice(choices.indexOf(local),1);
+        choices.splice(1,0,local);
+      }
+      if(backup.origin===location.origin)
+        choices.splice(choices.indexOf(local)+1,0,{...local,href:backup.href,illustration:true});
+      if(preview?.id===local.id && secure(preview.source)===local.source &&
+         typeof preview.webp==="string" && preview.webp.length<=160000 &&
+         /^UklGR[A-Za-z0-9+/]{10,}={0,2}$/.test(preview.webp)){
+        choices.unshift({...local,href:"data:image/webp;base64,"+preview.webp,inline:true,illustration:true});
+      }
+    }
+
+    let current=null, timer, placeholder, shown=false, drawn=false, stopped=false, sourceLink;
+    let tryListing=!local && car.stock && choices.some(item=>item.href.startsWith("https://foto.skladoveauta.sk/"));
+    let lookup;
+    const detach=()=>{
+      clearTimeout(timer);
+      if(current)current.onload=current.onerror=null;
+      current=null;
+    };
+    const stop=()=>{
+      stopped=true;
+      lookup?.abort();
+      detach();
+      clearTimeout(placeholder);
+      photoJobs.delete(stop);
+    };
+    photoJobs.add(stop);
+    function draw(){
+      if(stopped||shown||drawn)return;
+      drawn=true;
+      showDrawing(car,wrap);
+    }
+    // If remote images are slow, show an explicitly labelled illustration
+    // while continuing to look for an actual photograph.
+    placeholder=setTimeout(draw,850);
+    placeholder.unref?.();
+    const deadline=Date.now()+8500;
+    function next(){
+      if(stopped)return;
+      detach();
+      if(!choices.length&&!shown&&tryListing&&deadline-Date.now()>900){
+        draw();
+        tryListing=false;
+        lookup=new AbortController();
+        const abort=setTimeout(()=>lookup.abort(),Math.min(1900,deadline-Date.now()));
+        listingBackup(car,lookup.signal).then(items=>items.forEach(add)).catch(()=>{}).finally(()=>{
+          clearTimeout(abort);
+          next();
+        });
         return;
       }
-      const img = new Image();
-      img.alt = name;
-      img.loading = "eager";
-      img.decoding = "async";
-      img.referrerPolicy = "no-referrer";
+      const item=choices.shift();
+      if(!item||Date.now()>=deadline){
+        draw();
+        stop();
+        return;
+      }
+      const img=current=new Image();
+      img.alt=item.illustration?name+" – ilustračná fotografia, výbava sa môže líšiť":name;
+      img.loading="eager";
+      img.decoding="async";
+      img.referrerPolicy="no-referrer";
+      img.style.visibility="hidden";
       if(item.trim)img.style.objectFit="contain";
-      img.onerror = next;
-      img.onload = () => {
-        if(img.naturalWidth<280 || img.naturalHeight<140)return next();
-        const ratio=img.naturalWidth/img.naturalHeight;
-        const id=Number(item.href.match(/^\/photos\/(\d+)\.webp$/)?.[1]);
+      const fail=()=>{if(current===img&&!stopped)next()};
+      timer=setTimeout(fail,Math.min(deadline-Date.now(),item.inline?1200:choices.length?2300:4500));
+      timer.unref?.();
+      img.onerror=fail;
+      img.onload=()=>{
+        if(current!==img||stopped)return;
+        if(!(img.naturalWidth>=280&&img.naturalHeight>=140))return fail();
+        const ratio=img.naturalWidth/img.naturalHeight, id=item.id;
         if(ratio>1.92)img.style.objectFit="contain";
-        if(ratio<1.1){
-          // Portrait cover photographs from the price lists have a lower focal point.
-          img.style.objectPosition="center "+(id>=80&&id<=101?"73%":id>=102&&id<=122?"61%":"56%");
-        }
+        if(ratio<1.1)img.style.objectPosition="center "+(id>=80&&id<=101?"73%":id>=102&&id<=122?"61%":"56%");
+        wrap.style.background="";
         if(id>=43&&id<=47||id===51||id>=59&&id<=64)wrap.style.background="#000";
         if(id>=123&&id<=128||id>=48&&id<=58&&id!==51)wrap.style.background="linear-gradient(#e4e9ef,#fbfcfd 70%,#bec8d5)";
+        clearTimeout(placeholder);
+        img.style.visibility="visible";
+        wrap.replaceChildren(img);
+        shown=true;
         const title=item.illustration?"Ilustračná fotografia":"Zdroj fotografie";
-        link(actions,item.source,title,"card-action card-action-soft");
-        if(item.illustration)img.alt=name+" – ilustračná fotografia, výbava sa môže líšiť";
+        if(!sourceLink){
+          sourceLink=node("a","card-action card-action-soft");
+          sourceLink.target="_blank";
+          sourceLink.rel="noopener noreferrer";
+          actions.append(sourceLink);
+        }
+        sourceLink.href=item.source;
+        sourceLink.textContent=title;
+        // Only replace an intact preview after the real listing photo
+        // or a higher resolution local file has decoded successfully.
+        if(item.inline && choices.length && (choices[0].id===null||config.fullSizePhotos===true)){
+          choices.length=1;
+          return next();
+        }
+        stop();
       };
-      wrap.replaceChildren(img);
-      img.src = item.href;
+      if(!shown&&!drawn)wrap.replaceChildren(img);
+      img.src=item.href;
     }
     next();
   }
@@ -324,7 +500,11 @@
     const frame=node("div","photo"),body=node("div","body"),links=node("div","links");
     a.append(frame,body);
     const diff=c.difference;
-    let badge=diff?.field==="budget"?number(diff.value)+" € nad rozpočet":diff?"Nižší výkon":c.alternativeBrand?"Iná značka":c.market||"";
+    const changes=[];
+    if (diff?.field==="budget") changes.push(number(diff.overBudgetEUR??diff.value)+" € nad rozpočet");
+    if (diff?.belowPowerKw>0) changes.push(number(diff.belowPowerKw)+" kW pod minimom");
+    else if (diff?.field==="power") changes.push("Nižší výkon");
+    let badge=changes.join(" · ") || (c.alternativeBrand?"Iná značka":c.market||"");
     if(diff&&c.market)badge=c.market+" · "+badge;
     if(badge)body.append(node("strong","badge",badge));
     body.append(node("h3","",name));
@@ -365,11 +545,12 @@
   }
 
   function display(index){
+    stopPhotos();
     const data=pages[index];
     const sources=new Map((data.sources||[]).map(s=>[s.id,s]));
     results.replaceChildren(...data.cars.map((c,i)=>card(c,i,sources,!data.snapshot)));
     const empty=data.outcome==="empty";
-    $("resultsTitle").textContent=empty?"Bez zhody":data.cars.length===1?"Vybraný model":
+    $("resultsTitle").textContent=empty?"Bez zhody":data.exactCount===0?"Najbližšie alternatívy":data.cars.length===1?"Vybraný model":
       data.exactCount<data.cars.length?"Zhody a alternatívy":index?"Ďalšie modely":"Tvoje porovnanie";
     const stock=data.cars.some(c=>c.stock);
     $("resultNotice").textContent=empty?
@@ -390,7 +571,7 @@
         if(busy)return;
         el.value="";
         if(key==="brand")modelList();
-        section.hidden=true;countFilters();
+        clearResults();countFilters();
         if ($("advanced")) $("advanced").open=true;
         el.focus();
       };
@@ -428,7 +609,7 @@
       next.textContent=more?"Vyhľadávam…":"Ďalšie modely →";
     }
     label.textContent="Vyhľadávam…";
-    if(!more){section.hidden=true;results.replaceChildren();pages=[];pageNumber=-1}
+    if(!more){stopPhotos();section.hidden=true;results.replaceChildren();pages=[];pageNumber=-1}
     status("");
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),95000);
