@@ -1,27 +1,85 @@
 "use strict";
-// CARMATCH AI v74
+// CARMATCH AI v74.1
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
   const form = $("searchForm"), query = $("aiRequest"), button = $("searchButton");
   const results = $("results"), section = $("resultsSection");
   const label = button.querySelector(".button-label");
+  const prev = $("prev"), next = $("next"), nextHint = $("nextHint");
   let client, busy = false;
   let makes=[], pages=[], pageNumber=-1, lastInput="";
+
+  // Staršie HTML obsahuje len tri prázdne tlačidlá bez dát.
+  const presets = [
+    { id: "budget", label: "Do 20 000 €", text: "Auto do 20 000 €" },
+    { id: "family", label: "Rodinné SUV", text: "SUV pre 7 osôb do 70 000 €, nad 150 kW" },
+    { id: "cabrio", label: "Kabriolet", text: "Kabriolet nad 150 koní do 50 000 €" }
+  ];
+  function cleanText(value) {
+    if (typeof value !== "string") return "";
+    const text = value.trim();
+    return /^(?:undefined|null|\[object object\])$/i.test(text) ? "" : text;
+  }
+  function count() {
+    const counter = $("charCount");
+    if (counter) counter.textContent = query.value.length + " / " + query.maxLength;
+  }
+  function restoreQuery() {
+    // Prehliadač môže obnoviť starú chybnú hodnotu aj pri návrate na stránku.
+    if (query.value.trim() && !cleanText(query.value)) query.value = "";
+    count();
+  }
+  function clearResults() {
+    pages = [];
+    pageNumber = -1;
+    lastInput = "";
+    section.hidden = true;
+  }
+  function bindExamples() {
+    form.querySelectorAll(".example-chip").forEach((chip, index) => {
+      chip.type = "button";
+      const id = chip.dataset.exampleId;
+      const fallback = id ? presets.find(item => item.id === id) : presets[index];
+      const title = cleanText(chip.textContent) || fallback?.label;
+      const text = cleanText(chip.dataset.example) || fallback?.text;
+      if (!title || !text) {
+        chip.hidden = chip.disabled = true;
+        return;
+      }
+      chip.textContent = title;
+      chip.dataset.example = text;
+      chip.onclick = () => {
+        if (busy) return;
+        // Použi už skontrolovaný text aj po zmene alebo odstránení atribútu.
+        query.value = text;
+        count();
+        clearResults();
+        status("");
+        query.focus();
+      };
+    });
+  }
+  bindExamples();
+  restoreQuery();
+  window.addEventListener?.("pageshow", restoreQuery);
+
   const decimals={power:2,maxPower:2,length:3,maxConsumption:2};
   const numeric=["minBudget","budget","seats","trunk","length","power","maxPower","maxConsumption","year","minRange","minTow"];
   const labels={budget:"hornej hranice ceny",minBudget:"dolnej hranice ceny",seats:"počtu miest",trunk:"objemu kufra",length:"dĺžky",power:"minimálneho výkonu",maxPower:"maximálneho výkonu",maxConsumption:"spotreby",year:"modelového roka",minRange:"dojazdu",minTow:"hmotnosti prívesu",brand:"značky",model:"modelu",drive:"pohonu",fuel:"paliva",body:"karosérie",transmission:"prevodovky",avoid:"vylúčených značiek"};
   const norm=s=>s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").trim().replace(/[- ]+/g," ");
   function options(target,list){
-    $(target).replaceChildren(...list.map(s=>{const el=node("option");el.value=s;return el}));
+    $(target)?.replaceChildren(...list.map(s=>{const el=node("option");el.value=s;return el}));
   }
   function modelList(){
-    const brand=norm($("brand").value);
+    if (!$("modelList")) return;
+    const brand=norm($("brand")?.value || "");
     const key=({"vw":"volkswagen","mercedes":"mercedes benz","ds":"ds automobiles"})[brand]||brand;
     const names=makes.filter(m=>!key||norm(m.brand)===key).flatMap(m=>m.models);
     options("modelList",[...new Set(names)].sort((a,b)=>a.localeCompare(b,"sk",{numeric:true})));
   }
   async function loadOptions(){
+    if (!$("brandList") && !$("modelList")) return;
     try{
       const url=new URL(config.apiEndpoint||"/api/search",location.href);
       if(url.origin!==location.origin)return;
@@ -35,6 +93,7 @@
     }catch{ /* Written make and model names work without autocomplete. */ }
   }
   function countFilters(){
+    if (!$("filterCount") || !$("advanced")) return;
     const selected=[...$("advanced").querySelectorAll("input,select")].filter(el=>el.id!=="sort"&&el.value.trim());
     $("filterCount").textContent=selected.length?"("+selected.length+")":"";
   }
@@ -51,11 +110,8 @@
     $("usageCount").textContent=unlimited?"Testovací režim":Number.isInteger(n)?"Dnes zostáva "+n+" z "+limit:"Denný limit "+limit;
   }
   function resetView(){
-    const examples=
-      [["Do 20 000 €","Auto do 20 000 €"],["Rodinné SUV","SUV pre 7 osôb do 70 000 €, nad 150 kW"],["Kabriolet","Kabriolet nad 150 koní do 50 000 €"]];
-    form.querySelectorAll(".example-chip").forEach((el,i)=>{[el.textContent,el.dataset.example]=examples[i]});
-    pages=[];pageNumber=-1;lastInput="";
-    section.hidden=true;status("");modelList();countFilters();
+    clearResults();
+    status("");modelList();countFilters();
   }
 
   async function checkMode() {
@@ -74,7 +130,9 @@
     const filters = {};
     let invalid=null;
     for(const id of numeric){
-      const el=$(id),raw=el.value.trim();
+      const el=$(id);
+      if (!el) continue;
+      const raw=el.value.trim();
       el.setCustomValidity("");
       if(!raw)continue;
       const places=decimals[id]||0;
@@ -94,7 +152,7 @@
       }
     }
     if(invalid||!form.checkValidity()){
-      $("advanced").open=true;
+      if ($("advanced")) $("advanced").open=true;
       form.reportValidity();
       status("Skontroluj označené pole.", "error");
       return null;
@@ -103,13 +161,14 @@
       const value = $(id)?.value.trim()||"";
       if (value) filters[id === "avoidBrands" ? "avoid" : id] = value;
     }
+    restoreQuery();
     const naturalLanguage=query.value.trim().slice(0,1000);
     if (!naturalLanguage && !Object.keys(filters).length) {
       status("Vyber aspoň jeden filter alebo opíš auto.", "error");
       query.focus();
       return null;
     }
-    return {naturalLanguage,filters,scope:"sk",catalogue:true,sort:$("sort").value||"recommended",similar:$("similar").checked};
+    return {naturalLanguage,filters,scope:"sk",catalogue:true,sort:$("sort")?.value||"recommended",similar:$("similar")?.checked===true};
   }
 
   function failure(message) {
@@ -320,28 +379,30 @@
       (!stock&&displayDate(data.snapshot)?" k "+displayDate(data.snapshot):"")+" · Ilustračné fotografie":
       "Slovenská ponuka";
     const suggestions=$("suggestions");
-    suggestions.replaceChildren();
+    suggestions?.replaceChildren();
     for(const key of data.suggestions||[]){
-      if(!Object.hasOwn(labels,key))continue;
+      if(!suggestions||!Object.hasOwn(labels,key))continue;
+      const el=$(key==="avoid"?"avoidBrands":key);
+      if (!el) continue;
       const remove=node("button","example-chip","Bez "+labels[key]);
       remove.type="button";
       remove.onclick=()=>{
         if(busy)return;
-        const el=$(key==="avoid"?"avoidBrands":key);
         el.value="";
         if(key==="brand")modelList();
-        section.hidden=true;countFilters();$("advanced").open=true;
+        section.hidden=true;countFilters();
+        if ($("advanced")) $("advanced").open=true;
         el.focus();
       };
       suggestions.append(remove);
     }
-    $("prev").hidden=index===0;
+    if (prev) prev.hidden=index===0;
     const cached=index<pages.length-1;
-    $("next").hidden=!cached&&!data.hasMore;
-    $("nextHint").textContent=!cached&&data.hasMore&&!unlimited?"Nové porovnanie využije jedno vyhľadávanie.":"";
+    if (next) next.hidden=!cached&&!data.hasMore;
+    if (nextHint) nextHint.textContent=next&&!cached&&data.hasMore&&!unlimited?"Nové porovnanie využije jedno vyhľadávanie.":"";
     const slot=$("marketLink");
-    slot.replaceChildren();
-    if(data.moreUrl&&secure(data.moreUrl).startsWith("https://www.skladoveauta.sk/")){
+    slot?.replaceChildren();
+    if(slot&&data.moreUrl&&secure(data.moreUrl).startsWith("https://www.skladoveauta.sk/")){
       link(slot,data.moreUrl,"Ďalšie ponuky na skladoveauta.sk ↗");
       slot.append(node("small","","Niektoré filtre treba nastaviť znova."));
     }
@@ -361,8 +422,11 @@
     busy=button.disabled=true;
     const locked=Array.from(form.querySelectorAll("input,textarea,select,button")).filter(el=>!el.disabled);
     for(const el of locked)el.disabled=true;
-    $("next").disabled=$("prev").disabled=true;
-    $("next").textContent=more?"Vyhľadávam…":"Ďalšie modely →";
+    if (prev) prev.disabled=true;
+    if (next) {
+      next.disabled=true;
+      next.textContent=more?"Vyhľadávam…":"Ďalšie modely →";
+    }
     label.textContent="Vyhľadávam…";
     if(!more){section.hidden=true;results.replaceChildren();pages=[];pageNumber=-1}
     status("");
@@ -376,8 +440,8 @@
       if(JSON.stringify(payload())!==submitted){status("Zadanie sa zmenilo. Spusti nové vyhľadávanie.");return}
       if(more&&data.outcome==="empty"){
         pages[pageNumber].hasMore=false;
-        $("next").hidden=true;
-        $("nextHint").textContent="Ďalšie zhody sme nenašli.";
+        if (next) next.hidden=true;
+        if (nextHint) nextHint.textContent="Ďalšie zhody sme nenašli.";
         return;
       }
       lastInput=submitted;
@@ -386,19 +450,21 @@
       display(pageNumber);
     }catch(error){
       const message=error.publicMessage||"Skontroluj pripojenie a skús to znova.";
-      if(more)$("nextHint").textContent=message;
+      if(more && nextHint)nextHint.textContent=message;
       else status(message,"error");
     }finally{
       clearTimeout(timer);
       for(const el of locked)el.disabled=false;
-      $("next").disabled=$("prev").disabled=false;
-      $("next").textContent="Ďalšie modely →";
+      if (prev) prev.disabled=false;
+      if (next) {
+        next.disabled=false;
+        next.textContent="Ďalšie modely →";
+      }
       busy=button.disabled=false;
       label.textContent="Porovnať autá";
     }
   }
 
-  const count = () => { $("charCount").textContent = query.value.length + " / " + query.maxLength; };
   query.addEventListener("input",count);
   query.addEventListener("keydown",event => {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
@@ -407,31 +473,34 @@
     }
   });
   form.addEventListener("submit",event => { event.preventDefault(); findCars(); });
-  for (const chip of document.querySelectorAll(".example-chip")) {
-    chip.onclick = () => { query.value = chip.dataset.example; count(); section.hidden=true;query.focus(); };
-  }
-  $("advanced").ontoggle = () => {
-    form.querySelector(".summary-arrow").textContent = $("advanced").open ? "−" : "+";
+  const advanced = $("advanced");
+  if (advanced) advanced.ontoggle = () => {
+    const arrow = form.querySelector(".summary-arrow");
+    if (arrow) arrow.textContent = advanced.open ? "−" : "+";
   };
-  $("year").max = new Date().getUTCFullYear() + 1;
+  if ($("year")) $("year").max = new Date().getUTCFullYear() + 1;
   form.addEventListener("input",event=>{
     if(event.target.id==="brand")modelList();
     if(event.target.setCustomValidity)event.target.setCustomValidity("");
     countFilters();
-    if(!busy&&!section.hidden){section.hidden=true;pages=[];pageNumber=-1}
+    if(!busy&&!section.hidden)clearResults();
   });
-  $("prev").onclick=()=>{if(!busy&&pageNumber>0)display(--pageNumber)};
-  $("next").onclick=async()=>{
+  if (prev) prev.onclick=()=>{if(!busy&&pageNumber>0)display(--pageNumber)};
+  if (next) next.onclick=async()=>{
     if(busy)return;
     if(pageNumber+1<pages.length){display(++pageNumber);return}
     const input=payload();
     if(input)await executeSearch(input,JSON.stringify(input)===lastInput);
   };
   window.findCars = findCars;
-  count();
   button.disabled = false;
-  form.addEventListener("reset",()=>setTimeout(()=>{resetView();count();$("advanced").open=false;$("length").setCustomValidity("")},0));
-  $("similar").onchange=resetView;
+  form.addEventListener("reset",()=>setTimeout(()=>{
+    resetView();
+    count();
+    if (advanced) advanced.open=false;
+    for (const id of numeric) $(id)?.setCustomValidity("");
+  },0));
+  if ($("similar")) $("similar").onchange=resetView;
   resetView();
   loadOptions();
 })();
