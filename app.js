@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v75
+// CARMATCH AI v74.1
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -251,34 +251,16 @@
   // Keep the source paired with the image that actually loads.
   function photo(car, wrap, actions, name) {
     const choices = [], seen = new Set();
-    const endpoint = new URL(config.apiEndpoint || "/api/search", location.href);
-    function add(item) {
-      const local = /^\/photos\/(0|[1-9]\d{0,3})\.webp$/.exec(item?.url);
-      const href = local ? item.url : secure(item?.url);
-      const source = secure(item?.source);
-      if (!href || !source || seen.has(href)) return;
-      if (!(local || item.illustration || item.modelYearMatched || item.generationMatched ||
-            item.officialCurrentModel || item.recentCurrentYear)) return;
+    for (const item of car.imageCandidates || car.images || []) {
+      const href=/^\/photos\/\d+\.webp$/.test(item?.url)?item.url:secure(item?.url),source=secure(item?.source);
+      if(!href || !source || seen.has(href) || choices.length>=8)continue;
+      if(!(item.illustration || item.modelYearMatched || item.generationMatched || item.officialCurrentModel || item.recentCurrentYear)) continue;
+      choices.push({...item,href,source});
       seen.add(href);
-      const id = local ? Number(local[1]) : null;
-      choices.push({...item,href,source,id});
-      if (local && endpoint.origin === location.origin) {
-        const backup = new URL(endpoint);
-        backup.search = "?photo=" + id + "&v=75";
-        choices.push({...item,id,href:backup.href,source,illustration:true});
-      }
     }
-    for (const list of [car.imageCandidates,car.images]) {
-      if (Array.isArray(list)) for (const item of list.slice(0,8)) add(item);
-    }
-    if (car.photoStatus !== "unavailable") {
-      for (const url of [car.image,car.imageUrl]) add({url,source:car.photoSource,illustration:true});
-    }
-    // Try the original photo first. A local copy, if present, takes priority
-    // over a long series of other remote photos from the same unavailable host.
-    if (choices.length>2 && choices[0].id===null) {
-      choices.splice(1,choices.length-1,...choices.slice(1).sort((a,b)=>Number(a.id===null)-Number(b.id===null)));
-    }
+    const primary=secure(car.image || car.imageUrl);
+    if(!choices.length && primary && secure(car.photoSource) && car.photoStatus!=="unavailable")
+      choices.push({href:primary,source:car.photoSource,illustration:true});
     function next() {
       const item = choices.shift();
       if (!item) {
@@ -290,25 +272,12 @@
       img.loading = "eager";
       img.decoding = "async";
       img.referrerPolicy = "no-referrer";
-      img.style.visibility="hidden";
       if(item.trim)img.style.objectFit="contain";
-      let done=false;
-      function finish() {
-        if (done) return false;
-        done=true;
-        clearTimeout(timer);
-        img.onload=img.onerror=null;
-        return true;
-      }
-      const retry=()=>{ if (finish()) next(); };
-      const timer=setTimeout(retry,choices.length?3800:10000);
-      timer.unref?.();
-      img.onerror = retry;
+      img.onerror = next;
       img.onload = () => {
-        if (!finish()) return;
         if(img.naturalWidth<280 || img.naturalHeight<140)return next();
         const ratio=img.naturalWidth/img.naturalHeight;
-        const id=item.id;
+        const id=Number(item.href.match(/^\/photos\/(\d+)\.webp$/)?.[1]);
         if(ratio>1.92)img.style.objectFit="contain";
         if(ratio<1.1){
           // Portrait cover photographs from the price lists have a lower focal point.
@@ -319,7 +288,6 @@
         const title=item.illustration?"Ilustračná fotografia":"Zdroj fotografie";
         link(actions,item.source,title,"card-action card-action-soft");
         if(item.illustration)img.alt=name+" – ilustračná fotografia, výbava sa môže líšiť";
-        img.style.visibility="visible";
       };
       wrap.replaceChildren(img);
       img.src = item.href;
@@ -356,11 +324,7 @@
     const frame=node("div","photo"),body=node("div","body"),links=node("div","links");
     a.append(frame,body);
     const diff=c.difference;
-    const changes=[];
-    if (diff?.field==="budget") changes.push(number(diff.overBudgetEUR??diff.value)+" € nad rozpočet");
-    if (diff?.belowPowerKw>0) changes.push(number(diff.belowPowerKw)+" kW pod minimom");
-    else if (diff?.field==="power") changes.push("Nižší výkon");
-    let badge=changes.join(" · ") || (c.alternativeBrand?"Iná značka":c.market||"");
+    let badge=diff?.field==="budget"?number(diff.value)+" € nad rozpočet":diff?"Nižší výkon":c.alternativeBrand?"Iná značka":c.market||"";
     if(diff&&c.market)badge=c.market+" · "+badge;
     if(badge)body.append(node("strong","badge",badge));
     body.append(node("h3","",name));
@@ -405,7 +369,7 @@
     const sources=new Map((data.sources||[]).map(s=>[s.id,s]));
     results.replaceChildren(...data.cars.map((c,i)=>card(c,i,sources,!data.snapshot)));
     const empty=data.outcome==="empty";
-    $("resultsTitle").textContent=empty?"Bez zhody":data.exactCount===0?"Najbližšie alternatívy":data.cars.length===1?"Vybraný model":
+    $("resultsTitle").textContent=empty?"Bez zhody":data.cars.length===1?"Vybraný model":
       data.exactCount<data.cars.length?"Zhody a alternatívy":index?"Ďalšie modely":"Tvoje porovnanie";
     const stock=data.cars.some(c=>c.stock);
     $("resultNotice").textContent=empty?
