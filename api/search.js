@@ -1,6 +1,6 @@
 "use strict";
 
-// CARMATCH AI v73. Unlimited only in test deployments.
+// CARMATCH AI v74. Unlimited only in test deployments.
 const DAILY_LIMIT = 5;
 const trace=process.env.CARMATCH_DEBUG==="1"?console.info.bind(console):()=>{};
 const unlimited = ["preview", "development"].includes(process.env.VERCEL_ENV);
@@ -49,8 +49,8 @@ const SUPABASE_API_KEY =
 
 const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || "";
-const SERPER_API_KEY = process.env.SERPER_API_KEY || "";
-const TAVILY_API_KEY = process.env.TAVILY_API_KEY || "";
+const SERPER_API_KEY = process.env.CARMATCH_WEB_LOOKUP==="0"?"":process.env.SERPER_API_KEY || "";
+const TAVILY_API_KEY = process.env.CARMATCH_WEB_LOOKUP==="0"?"":process.env.TAVILY_API_KEY || "";
 
 class HttpError extends Error {
   constructor(message, statusCode = 500, code = "BACKEND_ERROR", details) {
@@ -129,12 +129,13 @@ function parseNumeric(value) {
 
 function normalizeFilters(input) {
   const source = input && typeof input === "object" && !Array.isArray(input) ? input : {};
-  const keys = ["brand","model","budget", "seats", "power", "trunk", "drive", "fuel", "body", "style", "length", "year", "avoid", "brandOrigin", "transmission", "maxConsumption"];
+  const keys = ["brand","model","availability","minBudget","maxPower","minRange","minTow","budget", "seats", "power", "trunk", "drive", "fuel", "body", "style", "length", "year", "avoid", "brandOrigin", "transmission", "maxConsumption"];
   const filters = {};
   for (const key of keys) {
     const value = source[key];
     if (value === null || value === undefined || value === "") continue;
-    if (["budget", "seats", "power", "trunk", "length", "year","maxConsumption"].includes(key)) {
+    if (["budget","minBudget","maxPower","minRange","minTow","seats","power","trunk","length","year","maxConsumption"].includes(key)) {
+      if(typeof value!=="number"&&!(typeof value==="string"&&/^\s*(?:\d{1,8}|\d{1,3}(?:[ .,\u00a0\u202f]\d{3})+)(?:[.,]\d{1,3})?\s*$/.test(value)))continue;
       const number = key === "length" && /^\d[.,]\d{3}$/.test(String(value))
         ? Number(String(value).replace(",", ".")) : parseNumeric(value);
       if (number !== null && number > 0) filters[key] = number;
@@ -272,8 +273,10 @@ function normalizeInput(body) {
   const inferred = inferNaturalLanguageFilters(naturalLanguage);
   const explicit = normalizeFilters(body.filters);
   const filters = { ...inferred, ...explicit };
+  if(explicit.availability&&!["stock","list"].includes(explicit.availability))
+    throw new HttpError("Skontroluj zdroj ponuky.",400,"INVALID_FILTERS");
   const invalid=Object.keys(body.filters||{}).some(k=>
-    ["budget","seats","power","trunk","year","length","maxConsumption"].includes(k)&&
+    ["budget","minBudget","maxPower","minRange","minTow","seats","power","trunk","year","length","maxConsumption"].includes(k)&&
     body.filters[k]!=null && body.filters[k]!=="" && !explicit[k]);
   if(invalid || (filters.seats && (!Number.isInteger(filters.seats)||filters.seats>9)) ||
     (filters.year&&(!Number.isInteger(filters.year)||filters.year>new Date().getUTCFullYear()+1)))
@@ -290,7 +293,7 @@ function normalizeInput(body) {
   if (!naturalLanguage && !Object.keys(filters).length) {
     throw new HttpError("Zadaj požiadavku alebo nastav aspoň jeden filter.", 400, "EMPTY_SEARCH");
   }
-  return deriveLimits({ naturalLanguage, filters, ...(explicit.brand?{forceBrand:true}:{}) },explicit);
+  return deriveLimits({ naturalLanguage, filters, structured:explicit, ...(explicit.brand?{forceBrand:true}:{}) },explicit);
 }
 
 function safeHttpsUrl(value) {
@@ -488,7 +491,7 @@ function recordSearchFailure(state, provider, error) {
   }
   if (exhausted || [401,403,429].includes(statusCode)) state.disabled[provider]=true;
   if(provider==="serper" && state.disabled.serper)state.disabled.serperImages=true;
-  if(exhausted)console.warn("CARMATCH AI: provider credits exhausted",{provider});
+  if(exhausted)trace("CARMATCH AI: paid service paused",{provider});
 }
 
 function searchFailureSummary(state) {
@@ -1310,7 +1313,7 @@ function canonicalizeBrand(value) {
     skoda: "Škoda",
     citroen: "Citroën"
   };
-  return aliases[key] || brand;
+  return Object.hasOwn(aliases,key)?aliases[key]:brand;
 }
 
 function canonicalizeCurrentModelName(brand, value) {
@@ -1479,7 +1482,7 @@ function brandAliases(brand) {
     skoda: ["skoda", "škoda"],
     citroen: ["citroen", "citroën"]
   };
-  return map[key] || [key];
+  return Object.hasOwn(map,key)?map[key]:[key];
 }
 
 function phrasePresent(haystack, phrase) {
@@ -3667,7 +3670,7 @@ function fuelKind(value) {
   if (/\b(?:hybrid\w*|hev|mhev)\b/.test(f)) return "Hybrid";
   if (/\b(?:diesel|naft\w*)\b/.test(f)) return "Diesel";
   if (/\b(?:benzin\w*|gasoline|petrol)\b/.test(f)) return "Benzín";
-  if (/\b(?:elektrick\w*|elektromobil|electric|bev|ev)\b/.test(f)) return "Elektrické";
+  if (/\b(?:elektrick\w*|elektromobil|elektro|electric|bev|ev)\b/.test(f)) return "Elektrické";
   return f;
 }
 
@@ -4414,7 +4417,7 @@ async function buildCars(input, state, prepared=[]) {
           generalSources=[];
         }
       }
-      if (state.hasLocal && state.webError && offlineSearch(state)) throw state.webError;
+      if ((state.hasLocal||state.exhausted?.size) && state.webError && offlineSearch(state)) throw state.webError;
       const lockedCandidates = [...verifiedByKey.values()].map(item => item.candidate);
       const queuedCandidates = [...candidateQueue];
       const directory=useDirectory(state);
@@ -5339,17 +5342,17 @@ function deriveLimits(input,explicit){
  }
  const engine=n.match(/\b(?:([0-9][.,]\d)\s*)?(t[ -]?gdi|tdi|tsi|tfsi|crdi|tce|dci|mpi|ecoblue|skyactiv[ -]?[gd])\b/);
  if(engine)f.engineCode=normalized(engine[0]).replaceAll(" ","");
- const edition=q.match(/\b(competition|gt3|gts|turbo s|jcw|rs|stepway)\b/);
+ const edition=q.match(/\b(competition|gt3|gts|gti|gtd|turbo s|jcw|rs|stepway)\b/);
  if(edition)f.edition=edition[0];
  const budgetFrom=n.match(/\b(?:od|nad|viac ako|aspon)\s*(\d{1,3}(?:[ .]\d{3})+|\d+(?:[.,]\d+)?)\s*(k\b|tisic\w*|eur\w*|€)/);
- if(budgetFrom){
+ if(budgetFrom&&!explicit.minBudget){
    f.minBudget=parseNumeric(budgetFrom[1])*(/^(k|tis)/.test(budgetFrom[2])?1000:1)+(/^(nad|viac)/.test(budgetFrom[0])?.01:0);
    if(!explicit.budget&&f.budget===parseNumeric(budgetFrom[1])&&!/\bdo\s*\d/.test(n))delete f.budget;
  }
  const interval=n.match(/\bod\s*(\d{1,3}(?:[ .]\d{3})+|\d{1,7})\s+do\s+[\d .]+\s*(tisic|k\b|eur|€)/);
- if(interval)f.minBudget=parseNumeric(interval[1])*(/^(k|tis)/.test(interval[2])?1000:1);
+ if(interval&&!explicit.minBudget)f.minBudget=parseNumeric(interval[1])*(/^(k|tis)/.test(interval[2])?1000:1);
  const maxPower=n.match(/(?:\b(do|pod|az|max(?:imalne)?\.?|najviac)|([<≤]=?))\s*(\d+(?:[.,]\d+)?)\s*(kw|koni|ps|hp)\b/);
- if(maxPower&&!/nabij\w*\s*$/.test(n.slice(0,maxPower.index))){
+ if(!explicit.maxPower&&maxPower&&!/nabij\w*\s*$/.test(n.slice(0,maxPower.index))){
    const unit=maxPower[4];
    f.maxPower=Number(maxPower[3].replace(",","."))*(unit==="kw"?1:unit==="hp"?.745699872:.73549875)-(["pod","<"].includes(maxPower[1]||maxPower[2])?.001:0);
    if(!explicit.power&&!/\b(?:nad|od|aspon|min\w*)\s*\d+\s*(?:kw|koni|ps|hp)\b/.test(n))delete f.power;
@@ -5364,9 +5367,9 @@ function deriveLimits(input,explicit){
    if(m)f.seats=namedSeats[m[1]];
  }
  const minRange=n.match(/\bdojazd\w*\s*(nad|aspon|od|min\w*\.?)?\s*(\d{2,4})\s*km\b/);
- if(minRange)f.minRange=+minRange[2]+Number(minRange[1]==="nad");
+ if(!explicit.minRange&&minRange)f.minRange=+minRange[2]+Number(minRange[1]==="nad");
  const tow=n.match(/\b(?:tahat|prives\w*)\s*(?:aspon|od|min\w*\.?)?\s*(\d ?\d{3})\s*kg/);
- if(tow)f.minTow=parseNumeric(tow[1]);
+ if(!explicit.minTow&&tow)f.minTow=parseNumeric(tow[1]);
  const cyl=q.match(/\b(?:v|r)?(3|4|5|6|8|10|12)\s*valc\w*|\b[vr](6|8|10|12)\b/);
  if(cyl){f.cylinders=Number(cyl[1]||cyl[2]);if(cyl[2])f.layout=cyl[0]}
  if(!explicit.year){
@@ -5396,8 +5399,18 @@ function deriveLimits(input,explicit){
    delete f.brandOrigin;
  }
  if(explicit.brand)f.brand=canonBrand(explicit.brand);
+ if(explicit.availability==null&&/\b(?:skladom|skladov\w* (?:auta|vozidla)|ihned k odberu)\b/.test(q))f.availability="stock";
+ if(explicit.minBudget)f.minBudget=explicit.minBudget;
+ if(explicit.maxPower)f.maxPower=explicit.maxPower;
  if(explicit.brand&&!f.brand||explicit.model&&!modelPart(explicit.model))throw new HttpError("Skontroluj značku alebo model.",400,"INVALID_FILTERS");
- if(explicit.model){f.model=modelPart(explicit.model);input.explicitModel=explicit.model}
+ if(explicit.model){
+   f.model=modelPart(explicit.model);
+   if(f.brand)for(const alias of brandAliases(f.brand)){
+     const prefix=modelPart(alias)+" ";
+     if(f.model.startsWith(prefix))f.model=f.model.slice(prefix.length);
+   }
+   input.explicitModel=explicit.model;
+ }
  if(explicit.body)input.forceBody=true;
  if(f.year!=null&&(!Number.isInteger(f.year)||f.year<1900||f.year>new Date().getUTCFullYear()+1))throw new HttpError("Skontroluj modelový rok.",400,"INVALID_FILTERS");
  if(f.seats!=null&&(!Number.isInteger(f.seats)||f.seats<1||f.seats>9)||f.minBudget>f.budget||f.power>f.maxPower)throw new HttpError("Skontroluj rozsah filtrov.",400,"INVALID_FILTERS");
@@ -5405,13 +5418,14 @@ function deriveLimits(input,explicit){
 }
 function meetsAdditional(car,f){
  const key=canonBrand(car.brand);
- if(f.engineCode&&!normalized(car.engine).replaceAll(" ","").includes(f.engineCode))return false;
+ if(f.engineCode&&!normalized(car.engine).replaceAll(" ","").includes(f.engineCode)&&!normalized(car.trim).replaceAll(" ","").includes(f.engineCode))return false;
  if(f.edition&&!wordIn(normalized([car.engine,car.model,car.trim].join(" ")),f.edition))return false;
  if(f.badges&&!f.badges.some(t=>wordIn(normalized(car.engine),t)))return false;
  if(f.premium&&!premiumMakes.has(key)||f.excludeMakes?.includes(key)||f.originMakes&&!f.originMakes.includes(key)||f.brands&&!f.brands.includes(key))return false;
  if(f.model&&!wordIn(modelPart(car.model),f.model))return false;
  if(f.modelNames&&!f.modelNames.includes(nameKey(car))||f.excludedModels?.includes(nameKey(car)))return false;
- if(f.excludedFuels?.includes("Diesel")&&/naft|diesel/.test(normalized(car.fuel)))return false;
+ if(f.excludedFuels?.includes("Diesel")&&/naft|diesel|\btdi\b|\bcrdi\b/.test(normalized(car.fuel+" "+car.engine)))return false;
+ if(f.excludedFuels?.includes("Benzín")&&/benzin|petrol|gasoline|\btfsi\b|\btsi\b/.test(normalized(car.fuel+" "+car.engine)))return false;
  if(f.fuelOptions&&!f.fuelOptions.includes(fuelKind(car.fuel)))return false;
  if(f.bodyOptions&&!f.bodyOptions.some(x=>normalized(x)===normalized(car.body)))return false;
  if(f.driveOptions&&!f.driveOptions.some(x=>drivetrainMatches(car.drivetrain,x)))return false;
@@ -5442,6 +5456,7 @@ function supplierRow(row,asOf){
  const {priceEUR,powerKw}=row;
  if(!Number.isFinite(priceEUR)||priceEUR<1000||priceEUR>5e7||!Number.isFinite(powerKw)||powerKw<1||powerKw>5000)return null;
  if(row.currency&&row.currency!=="EUR"||row.vatIncluded!==true||row.market!=="SK")return null;
+ if(row.modelYear!=null&&(!Number.isInteger(row.modelYear)||row.modelYear<1900||row.modelYear>new Date().getUTCFullYear()+1))return null;
  for(const k of ["priceSource","photoSource","image","officialUrl","configurator","tech"]){
    const url=typeof row[k]==="string"&&row[k].length<1800&&safeHttpsUrl(row[k]);
    if(url)c[k]=url;
@@ -5449,7 +5464,7 @@ function supplierRow(row,asOf){
  if(!c.priceSource||!c.photoSource||!c.image)return null;
  c.brand=canonicalizeBrand(c.brand);
  c.name=c.brand+" "+c.model;
- c.body=bodyVocabulary[foldQuery(c.body)]||c.body;
+ c.body=Object.hasOwn(bodyVocabulary,foldQuery(c.body))?bodyVocabulary[foldQuery(c.body)]:c.body;
  c.power=+powerKw.toFixed(2)+" kW";
  c.price=+priceEUR.toFixed(2)+" €";
  for(const k of ["seats","modelYear","ps","lengthMm","widthMm","heightMm","tankL","trunkLiters","towKg","torqueNm","cylinders","wheelbaseMm","rangeKm","maxKmh","sprint","weightKg"])
@@ -5457,7 +5472,7 @@ function supplierRow(row,asOf){
  for(const k of ["trim","consumptionWltp","priceNote","generation","comfort"])if(typeof row[k]==="string")c[k]=cleanString(row[k],180);
  return c;
 }
-let feedCache=[],feedRefresh=0,feedPending=null;
+const supplierCaches=new Map();
 async function loadSupplier(url){
  const r=await fetch(url,{headers:{Accept:"application/json"},redirect:"error",signal:AbortSignal.timeout(2500)});
  if(!r.ok||!r.body)throw Error("feed unavailable");
@@ -5473,19 +5488,33 @@ async function loadSupplier(url){
  if(!rows.length&&data.cars.length)throw Error("no usable rows");
  return rows;
 }
-async function supplierRows(){
- const url=safeHttpsUrl(process.env.CARMATCH_FEED_URL);
- if(!url)return [];
- if(Date.now()>=feedRefresh&&!feedPending){
-   feedPending=loadSupplier(url).then(rows=>{
-     feedCache=rows;feedRefresh=Date.now()+300000;
-   }).catch(()=>{
-     feedRefresh=Date.now()+60000;
-     console.warn("CARMATCH AI: feed unavailable, using last valid inventory");
-   }).finally(()=>{feedPending=null});
+async function readSupplier(url){
+ let cache=supplierCaches.get(url);
+ if(!cache){
+   cache={rows:[],refresh:0,pending:null};
+   supplierCaches.set(url,cache);
  }
- if(feedPending)await feedPending;
- return feedCache.length&&freshDate(feedCache[0].asOf,31)?feedCache:[];
+ if(Date.now()>=cache.refresh&&!cache.pending){
+   cache.pending=loadSupplier(url).then(rows=>{
+     cache.rows=rows;cache.refresh=Date.now()+300000;
+   }).catch(()=>{
+     cache.refresh=Date.now()+60000;
+     trace("CARMATCH AI: feed offline, using previous valid records");
+   }).finally(()=>{cache.pending=null});
+ }
+ if(cache.pending)await cache.pending;
+ return cache.rows.length&&freshDate(cache.rows[0].asOf,31)?cache.rows:[];
+}
+async function supplierRows(){
+ // Fixed server settings only. Separate caches prevent one failing provider
+ // from invalidating other sources. Newer versions of a record take priority.
+ let more=[];
+ try{more=JSON.parse(process.env.CARMATCH_FEED_URLS||"[]")}catch{}
+ if(!Array.isArray(more))more=[];
+ const urls=[...new Set([process.env.CARMATCH_FEED_URL,...more]
+    .filter(x=>typeof x==="string").map(safeHttpsUrl).filter(Boolean))].slice(0,4);
+ const sets=await Promise.all(urls.map(readSupplier));
+ return sets.sort((a,b)=>(b[0]?.asOf||"").localeCompare(a[0]?.asOf||"")).flat();
 }
 
 // Build the search index from the inventory. No query templates or per-query lists.
@@ -5504,6 +5533,9 @@ function identityIndex(rows){
      if(/^(?:m?\d{3}[ide]|[ms]\d{2}[ide]?|[xes]drive\d{2}[ide]?)$/.test(t))badges.add(t);
    const basic=name.replace(/ (?:kombi|touring(?: sports)?|sedan|hatchback|sportswagon|cabrio|fastback|kupe|e tech|electric)$/,"");
    const aliases=new Set([name,basic]);
+   const short=name.replace(/ (?:avant|limuzina|variant|sw|sportstourer|phev|hybrid|5d)$/,"");
+   if(short.length>=2)aliases.add(short);
+   if(name.startsWith("trieda "))aliases.add(name.slice(7)+" class");
    if(name.startsWith("rad ")){
      const number=name.slice(4,5);
      aliases.add("rad "+number);
@@ -5524,27 +5556,46 @@ const INDEX=identityIndex(BUNDLED);
 const inventoryInfo={date:SNAPSHOT_DATE,variants:BUNDLED.length,models:new Set(BUNDLED.map(nameKey)).size,brands:new Set(BUNDLED.map(c=>c.brand)).size};
 function resolveNames(input,index){
  const f=input.filters;
- let q=modelPart(input.naturalLanguage);
+ if(!input.naturalLanguage&&!f.model)return;
+ let q=modelPart(input.naturalLanguage)
+   .replace(/\bbmw\s*([1-8])\b(?!\s*(?:miest\w*|osob\w*|l|kw|dver\w*|valc\w*|met\w*|m|sedad\w*|k|tisic)\b)/g,"bmw rad $1")
+   .replace(/\bmercedes (?:triedy |triedu |class )?([acegs])(?: class)?\b(?= (?:do|od|s |nad|pod|na|automat|diesel|benzin)|$)/g,"mercedes trieda $1");
  const makes=new Set(),ignore=new Set(),include=new Set(),exclude=new Set();
  const seen=[];
  for(const [word,key] of index.makes){
    if(!wordIn(q,word))continue;
+   if(word==="ds"&&/\bds \d+ (?:kw|l|eur)\b/.test(q))continue;
    if(word==="mini"&&/\bmini (?:auto|auta|suv|dodavka)\b/.test(q))continue;
    if(negated(q,word)||brandIsAvoided(key,f.avoid))ignore.add(key);
    else {makes.add(key);seen.push(word)}
  }
  if(!input.forceBrand&&ignore.has(f.brand))delete f.brand;
+ if(input.explicitModel&&!input.forceBrand&&makes.size&&!index.models.some(([a,names])=>
+    a===modelPart(input.explicitModel)&&[...names].some(n=>[...makes].some(k=>n.startsWith(k+" "))))){
+   // A selected model overrides a conflicting make inferred from prose only
+   // if this model has an unambiguous entry in the index.
+   if(index.models.some(([a])=>a===modelPart(input.explicitModel))){
+     makes.clear();delete f.brand;
+   }
+ }
  if(ignore.size)f.avoid=[...new Set([f.avoid,...ignore].filter(Boolean).join(", ").split(", "))].join(", ");
  if(!input.forceBrand&&makes.size){
    if(makes.size===1)f.brand=[...makes][0];
    else {delete f.brand;f.brands=[...makes]}
  }
- const codes=q.split(" ").filter(t=>index.badges.has(t));
+ const codes=input.explicitModel?[]:q.split(" ").filter(t=>index.badges.has(t));
  if(codes.length)f.badges=codes;
- if(f.model)q=modelPart(f.model);
+ if(f.model){
+   if(f.brand==="bmw"&&/^[1-8]$/.test(f.model))f.model="rad "+f.model;
+   if(f.brand==="mercedes benz"&&/^[acegs]$/.test(f.model))f.model="trieda "+f.model;
+   q=modelPart(f.model);
+ }
  if(!f.model&&/\bgran kupe\b/.test(q)&&!input.forceBody&&f.body==="Kupé")delete f.body;
  for(const [a,names] of index.models){
-   if(!wordIn(q,a))continue;
+   if(!wordIn(q,a)||f.model&&q!==a)continue;
+   if(!f.model&&input.forceBrand&&makes.size&&!makes.has(f.brand)&&
+       ![...names].some(n=>n.startsWith(f.brand+" ")))continue;
+   if(!f.model&&/^\d+$/.test(a)&&(new RegExp("\\b(?:do|nad|pod|od|aspon|max|minimalne|cena|rok|za) "+a+"\\b").test(q)||new RegExp("\\b"+a+" (?:eur|kw|hp|koni|ps|kg|l|litrov|mm|km|tisic|k)\\b").test(q)))continue;
    const dest=negated(q,a)||[...ignore].some(key=>wordIn(q,foldQuery(key)+" "+a))?exclude:include;
    for(const name of names)dest.add(name);
    q=without(q,a);
@@ -5591,37 +5642,520 @@ function preference(c,p,amount,kw){
  if(p.comfort)score+=(premiumMakes.has(canonBrand(c.brand))?4:0)+(/automat/i.test(c.transmission)?1:0)+(c.comfort?2:0);
  return score;
 }
-function catalogue(input,similar,supplier=[],archive=false){
- const rows=freshDate(SNAPSHOT_DATE)||archive?BUNDLED:[];
- const pool=supplier.length?[...supplier,...rows]:rows;
- resolveNames(input,supplier.length?identityIndex(pool):INDEX);
+// Public SK inventory. The model directory is for discovery only. No ranges,
+// model-level prices, fields from other listings or user URLs can become a car.
+const STOCK_ORIGIN="https://www.skladoveauta.sk";
+const STOCK_LIST=STOCK_ORIGIN+"/llms-full.txt";
+const STOCK_ON=process.env.CARMATCH_STOCK!=="0";
+const checkedPhotos=new Map();
+async function stockPhotos(result){
+ if(!result?.cars?.some(c=>c.stock&&!c.imageCandidates?.length&&c.modelYear))return result;
+ const cars=await Promise.all(result.cars.map(async c=>{
+   if(!c.stock||c.imageCandidates?.length||!c.modelYear)return c;
+   const key=JSON.stringify([c.brand,c.model,c.modelYear]);
+   const saved=checkedPhotos.get(key);
+   if(saved?.until>Date.now())return {...c,imageCandidates:saved.list};
+   const list=await searchCommonsPhotos({...c,trim:""},{deadlineAt:Date.now()+REQUEST_SAFETY_BUFFER_MS+1600}).catch(()=>[]);
+   if(checkedPhotos.size>=150)checkedPhotos.delete(checkedPhotos.keys().next().value);
+   checkedPhotos.set(key,{list,until:Date.now()+(list.length?3600000:180000)});
+   return list.length?{...c,imageCandidates:list}:c;
+ }));
+ return {...result,cars};
+}
+const stockMemo=new Map();
+let stockPause=0;
+const directoryPath=/^\/[a-z0-9-]+\/[a-z0-9-]+\/$/;
+const detailPath=/^\/[a-z0-9-]+\/[a-z0-9-]+\/\d+-[a-z0-9-]+\/$/;
+function stockUrl(raw,kind,base=STOCK_ORIGIN+"/"){
+ if(typeof raw!=="string"||raw.length>640)return "";
+ try{
+   const u=new URL(raw,base);
+   return u.origin===STOCK_ORIGIN&&!u.username&&!u.password&&!u.search&&!u.hash&&
+     (kind==="model"?directoryPath:detailPath).test(u.pathname)&&
+     !/^\/(?:admin|hladat|predajca|p|suhlas|odber|sledovane-auta)\//.test(u.pathname)?u.href:"";
+ }catch{return ""}
+}
+function displayModel(brand,model){
+ let m=cleanString(model,90).replace(/^(?:nové|nový)\s+|\s+nové$/gi,"");
+ if(m.toLowerCase().startsWith(brand.toLowerCase()+" "))m=m.slice(brand.length+1);
+ if(brand==="BMW"&&/^[1-8]$/.test(m))return "Rad "+m;
+ return m.replace(/\s+SUV$/i,"").trim();
+}
+function parseStockIndex(text){
+ const raw=String(text).replace(/\r/g,"");
+ const asOf=raw.slice(0,600).match(/stav k (20\d\d-\d\d-\d\d)/i)?.[1];
+ if(!freshDate(asOf,4)||!/na Slovensku[\s\S]{1,100}EUR vrátane DPH/i.test(raw.slice(0,600)))return null;
+ const models=[];
+ let brand="",active=null;
+ for(const line of raw.split("\n")){
+   if(line.length>1100)continue;
+   if(line.startsWith("## ")){brand=cleanString(line.slice(3),70);active=null;continue}
+   if(line.startsWith("### ")){
+     active=null;
+     if(!brand||!line.startsWith("### "+brand+" "))continue;
+     const original=cleanString(line.slice(5+brand.length),90);
+     const model=displayModel(brand,original);
+     if(!model||!normalized(model)||!normalized(brand)||brand==="Toyota"&&/^lexus\b/i.test(model))continue;
+     active={brand,model,original,offers:[],asOf};
+   }
+   if(!active)continue;
+   if(line.startsWith("Palivo: "))active.fuels=line.slice(8,270);
+   if(line.startsWith("Všetky ponuky: ")){
+     const page=stockUrl(line.split(": ")[1],"model");
+     if(!page||!page.startsWith(STOCK_ORIGIN+"/"+normalized(brand).replaceAll(" ","-")+"/")){active=null;continue}
+     active.page=page;
+     models.push(active);
+     if(models.length>2500)return null;
+     continue;
+   }
+   if(!active.page||!line.startsWith("- ")||active.offers.length>=10)continue;
+   const split=line.lastIndexOf(": https://");
+   if(split<0)continue;
+   const url=stockUrl(line.slice(split+2),"detail");
+   if(!url.startsWith(active.page))continue;
+   const parts=line.slice(2,split).match(/^(.+?),\s*([\d\s.,]+)\s*€/);
+   if(!parts)continue;
+   const hintPrice=parseNumeric(parts[2]);
+   if(hintPrice>0)active.offers.push({url,title:cleanString(parts[1],210),hintPrice});
+ }
+ return models.length?{asOf,models}:null;
+}
+function jsonLD(html,type){
+ for(const m of html.matchAll(/<script\b[^>]{0,550}\btype=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script\s*>/gi)){
+   try{const x=JSON.parse(m[1]);if(x?.["@type"]===type)return x}catch{}
+ }
+ return null;
+}
+function stockDetail(html,entry,item){
+ const data=jsonLD(html,"Car");
+ const offer=data?.offers,price=offer?.priceSpecification;
+ if(!data||offer?.["@type"]!=="Offer"||offer.availability!=="https://schema.org/InStock"||
+    (offer.itemCondition||data.itemCondition)!=="https://schema.org/NewCondition"||
+    data.itemCondition&&data.itemCondition!=="https://schema.org/NewCondition"||
+    offer.priceCurrency!=="EUR"||price?.valueAddedTaxIncluded!==true||price.priceCurrency!=="EUR"||
+    price.price!==offer.price||!Number.isFinite(offer.price)||offer.price<1000||offer.price>5e7||
+    offer.seller?.address?.addressCountry&&offer.seller.address.addressCountry!=="SK"||
+    offer.url!==item.url||data.url!==item.url||!item.url.startsWith(entry.page)||
+    canonBrand(data.brand?.name)!==canonBrand(entry.brand)||normalized(data.model)!==normalized(entry.original))return null;
+ const history=html.match(/\bOd 20\d\d-\d\d-\d\d do (20\d\d-\d\d-\d\d):/);
+ const asOf=history?.[1]||entry.asOf;
+ if(!freshDate(asOf,4))return null;
+ const block=html.match(/<dl class="specs">([\s\S]{1,8000}?)<\/dl>/i)?.[1]||"";
+ const specs=new Map([...block.matchAll(/<dt>([^<]{1,80})<\/dt>\s*<dd[^>]*>([^<]{1,240})<\/dd>/gi)]
+    .map(m=>[normalized(m[1]),stripHtml(m[2],160)]));
+ const get=k=>specs.get(k)||"";
+ const rawPower=data.vehicleEngine?.enginePower;
+ const kw=rawPower?.unitCode==="KWT"?rawPower.value:null;
+ const htmlPower=parsePowerKw(get("vykon"));
+ if(kw!=null&&htmlPower&&Math.abs(kw-htmlPower)>0.51)return null;
+ const value=kw??htmlPower;
+ if(value!=null&&(!Number.isFinite(value)||value<1||value>5000))return null;
+ const variant=cleanString(data.vehicleConfiguration,150);
+ const engine=get("motor");
+ const car={brand:entry.brand,model:entry.model,name:entry.brand+" "+entry.model,asOf,
+   price:+offer.price.toFixed(2)+" €",priceSource:item.url,stock:true,
+   dealer:cleanString(offer.seller?.name,90),city:cleanString(offer.seller?.address?.addressLocality,80)};
+ if(engine)car.engine=engine;
+ if(variant&&normalized(variant)!==normalized(engine)&&normalized(variant)!==normalized(car.model))
+   car.trim=variant.toLowerCase().startsWith(car.model.toLowerCase()+" ")?variant.slice(car.model.length+1):variant;
+ if(value)car.power=value+" kW";
+ const rawFuel=get("palivo");
+ const fuel=fuelKind(rawFuel||data.fuelType);
+ const signature=normalized([data.model,engine,variant].join(" "));
+ if(/^(?:prevodovka|pohon|lokalita)\b/.test(normalized(rawFuel)))return null;
+ if(["Benzín","Diesel"].includes(fuel)&&/\b(?:elektrick\w*|electric|bev|ev)\b/.test(signature))return null;
+ if(Object.values(fuelVocabulary).includes(fuel)){
+   car.fuel=fuel;
+   if(fuel==="Hybrid"&&/\b(?:nafta|diesel|benzin)\b/.test(normalized(rawFuel)))
+     car.fuel=/nafta|diesel/.test(normalized(rawFuel))?"Hybrid (diesel)":"Hybrid (benzín)";
+   if(["Benzín","Diesel"].includes(fuel)&&/\b(?:hybrid\w*|mhev|phev)\b/.test(signature))
+     car.fuel=(/\bphev\b|\bplug in\b/.test(signature)?"Plug-in hybrid":"Hybrid")+" ("+fuel.toLowerCase()+")";
+ }
+ const body=foldQuery(data.bodyType||get("karoseria"));
+ if(Object.hasOwn(bodyVocabulary,body))car.body=bodyVocabulary[body];
+ if(!car.body&&/\b(?:kombi|avant|touring|sportstourer|sw|combi|variant)\b/.test(normalized(data.model)))car.body="Kombi";
+ if(!car.body&&/\b(?:suv|limuzina|sedan|hatchback|kabriolet|cabrio|pickup)\b/.test(normalized(data.model)))
+   car.body=bodyVocabulary[foldQuery(normalized(data.model).match(/\b(suv|limuzina|sedan|hatchback|kabriolet|cabrio|pickup)\b/)[1])];
+ const d=foldQuery(data.driveWheelConfiguration||get("pohon"));
+ if(/\b(?:awd|4x4|4wd)\b/.test(d))car.drivetrain="4x4";
+ else if(/\b(?:fwd|predny|prednych)\b/.test(d))car.drivetrain="FWD";
+ else if(/\b(?:rwd|zadny|zadnych)\b/.test(d))car.drivetrain="RWD";
+ else if(/\b(?:4x2|2wd)\b/.test(d))car.drivetrain="4x2";
+ const gear=normalized(data.vehicleTransmission||get("prevodovka"));
+ if(/\b(?:automat\w*|\d*at\d*|dsg\d*|cvt|[sx] tronic|e?dct\d*|edcs\d*|tiptronic|a[4-9])\b/.test(gear))car.transmission="Automatická";
+ else if(/\b(?:manual\w*|\d*mt\d*|mech\w*|bvm\d*|m[4-7])\b/.test(gear))car.transmission="Manuálna";
+ const year=Number(data.vehicleModelDate||get("modelovy rok"));
+ if(Number.isInteger(year)&&year>=2000&&year<=new Date().getUTCFullYear()+1)car.modelYear=year;
+ const seats=Number(data.numberOfSeats?.value??data.numberOfSeats??get("pocet miest"));
+ if(seats>=1&&seats<=9&&Number.isInteger(seats))car.seats=seats;
+ else{
+   const m=normalized(variant).match(/\b([2-9]) (?:miest|miestne|miestna|miestny|sedadiel)\b/);
+   if(m&&!/\b\d \d miest/.test(normalized(variant)))car.seats=+m[1];
+ }
+ // Strict single values only. No conversions from other trims or generic pages.
+ const numericSpec=(key,pattern,min,max)=>{
+   const m=get(key).match(pattern);
+   const v=m&&Number(m[1].replace(/\s/g,""));
+   return v>=min&&v<=max?v:null;
+ };
+ for(const [field,key,re,min,max] of [
+   ["lengthMm","dlzka",/^(\d\s?\d{3})\s*mm$/i,1500,8000],
+   ["trunkLiters","objem batozinoveho priestoru",/^(\d{2,4})\s*l$/i,10,5000],
+   ["rangeKm","dojazd wltp",/^(\d{1,4})\s*km$/i,5,3000],
+   ["towKg","brzdeny prives",/^(\d\s?\d{2,3})\s*kg$/i,100,9000],
+   ["torqueNm","krutiaci moment",/^(\d{2,4})\s*nm$/i,10,9000]
+ ]){
+   const quantity=numericSpec(key,re,min,max);
+   if(quantity)car[field]=quantity;
+ }
+ const wltp=get("kombinovana spotreba wltp");
+ if(/^\d{1,2}(?:[.,]\d{1,2})?(?:\s*[-–]\s*\d{1,2}(?:[.,]\d{1,2})?)?\s*(?:l|kWh)\s*\/\s*100\s*km$/i.test(wltp))
+    car.consumptionWltp=wltp;
+ if(!car.fuel&&!car.power)return null;
+ const images=(Array.isArray(data.image)?data.image:[data.image]).filter(url=>
+   typeof url==="string"&&/^https:\/\/foto\.skladoveauta\.sk\/(?:sk\/(?:models|cars)|cz\/models)\/[a-zA-Z0-9_/-]+\.(?:webp|jpe?g|png)$/.test(url));
+ if(images.length){
+   car.image=images[0];car.photoSource=item.url;
+   car.imageCandidates=images.slice(0,3).map(url=>({url,source:item.url,illustration:true}));
+ }
+ {
+   const same=BUNDLED.find(r=>nameKey(r)===nameKey(car)&&r.image&&r.photoSource&&
+     (!car.body||car.body===r.body)&&(!car.modelYear||!r.modelYear||r.modelYear===car.modelYear));
+   if(same){
+     const pic={url:same.image,source:same.photoSource,illustration:true};
+     if(!car.image){car.image=same.image;car.photoSource=same.photoSource}
+     (car.imageCandidates??=[]).push(pic);
+   }
+ }
+ return car;
+}
+
+// Cache only public records and share in-flight lookups. Keep a bound on
+// parallelism, time, size and negative retries even across simultaneous users.
+let stockActive=0;
+async function stockRead(url,parse,ttl){
+ const index=url===STOCK_LIST;
+ if(!STOCK_ON||!index&&!stockUrl(url,"detail")&&!stockUrl(url,"model"))return null;
+ const old=stockMemo.get(url);
+ if(old?.pending)return old.pending;
+ if(old?.until>Date.now())return old.value;
+ if(stockPause>Date.now()||stockActive>=6)return null;
+ stockActive++;
+ const pending=(async()=>{
+   try{
+     const r=await fetch(url,{headers:{Accept:index?"text/plain":"text/html","User-Agent":"CarMatchAI/3.0 (https://carmatchai.vercel.app)"},redirect:"error",signal:AbortSignal.timeout(index?9200:8100)});
+     if([403,429].includes(r.status))stockPause=Date.now()+600000;
+     if(!r.ok||!r.body){await r.body?.cancel();return null}
+     const chunks=[];let total=0;
+     for await(const part of r.body){
+       total+=part.length;
+       if(total>(index?2200000:420000))return null;
+       chunks.push(part);
+     }
+     return parse(Buffer.concat(chunks).toString("utf8"));
+   }catch{return null}
+ })();
+ stockMemo.set(url,{pending});
+ try{
+   const live=await pending;
+   // Old directories can still locate a detail page. Never reuse a previous
+   // vehicle as available once its own detail check failed.
+   const value=live||(index&&freshDate(old?.value?.asOf,4)?old.value:null);
+   if(stockMemo.size>460)for(const [k,v] of stockMemo){
+     if(!v.pending&&k!==STOCK_LIST)stockMemo.delete(k);
+     if(stockMemo.size<=410)break;
+   }
+   stockMemo.set(url,{value,until:Date.now()+(live?ttl:90000)});
+   return value;
+ }finally{stockActive--}
+}
+async function marketIndex(){
+ const data=await stockRead(STOCK_LIST,parseStockIndex,1800000);
+ return data&&freshDate(data.asOf,4)?data:null;
+}
+function modelOffers(html,model){
+ const list=jsonLD(html,"ItemList")?.itemListElement;
+ if(!Array.isArray(list))return null;
+ const extra=[];
+ for(const a of list.slice(0,40)){
+   const url=stockUrl(a.url,"detail");
+   if(url.startsWith(model.page))extra.push({url,title:cleanString(a.name,180)});
+ }
+ return extra.length?extra:null;
+}
+function familyOf(car){
+ return nameKey(car).replace(/ (?:plug in hybrid|hybrid|phev|5d|sportback|shs h)$/,"").replace(/ (?:kombi|combi|touring(?: sports)?|sedan|hatchback|sportswagon|cabrio|fastback|kupe|electric|stepway|limuzina|avant|variant|sportstourer|sw)$/,"");
+}
+function allowedMake(c,f){
+ const key=canonBrand(c.brand);
+ return preferredBrand(c.brand,f)&&(!f.avoid||!brandIsAvoided(c.brand,f.avoid))&&
+   (!f.premium||premiumMakes.has(key))&&!f.excludeMakes?.includes(key)&&
+   (!f.originMakes||f.originMakes.includes(key))&&(!f.brands||f.brands.includes(key));
+}
+function allowedName(c,f){
+ return (!f.modelNames||f.modelNames.includes(nameKey(c)))&&
+   (!f.model||wordIn(modelPart(c.model),f.model))&&!f.excludedModels?.includes(nameKey(c));
+}
+function matchesFilters(car,f){
+ try{validateFilters([car],f);return true}
+ catch(e){if(e.code==="FILTER_NOT_VERIFIED")return false;throw e}
+}
+// These hints only order HTTP requests. Every actual result is checked again
+// against the full, unmodified filter set from the customer.
+const bodyIndex=new Set(BUNDLED.map(r=>nameKey(r)+"|"+normalized(r.body)));
+function priorityForOffer(entry,item,input){
+ const f=input.filters;
+ const q=normalized(item.title),kw=parsePowerKw(item.title);
+ let score=0;
+ if(f.budget&&item.hintPrice>f.budget)score-=50;
+ if(f.minBudget&&item.hintPrice<f.minBudget)score-=40;
+ if(kw&&f.power)score+=kw>=f.power?22:-40;
+ if(kw&&f.maxPower)score+=kw<=f.maxPower?15:-35;
+ if(f.seats&&wordIn(q,f.seats+" miest"))score+=30;
+ if(f.drive&&drivetrainMatches(q,f.drive))score+=16;
+ if(f.transmission&&(/automat/i.test(f.transmission)?/\b(\d*at\d*|dsg\w*|dct\w*|autom\w*|cvt|x tronic|e cvt)\b/:/\b(\d*mt\d*|bvm\w*|manual\w*)\b/).test(q))score+=15;
+ if(f.body){
+   const b=normalized(f.body);
+   if(wordIn(q,b)||b==="kombi"&&/\b(sw|touring|sportstourer|avant|combi|variant)\b/.test(q)||b==="sedan"&&wordIn(q,"limuzina"))score+=25;
+   if(bodyIndex.has(nameKey(entry)+"|"+b))score+=12;
+ }
+ if(f.fuel){
+   const fuel=fuelKind(f.fuel);
+   if(fuelKind(q)===fuel)score+=16;
+   if(entry.fuels&&!normalized(entry.fuels).includes(fuel==="Elektrické"?"elektromobil":normalized(fuel)))score-=14;
+ }
+ if(f.edition&&wordIn(q,f.edition))score+=25;
+ if(f.engineCode&&q.replaceAll(" ","").includes(f.engineCode))score+=22;
+ if(f.badges?.some(x=>wordIn(q,x)))score+=22;
+ if(input.sort==="power"&&kw)score+=kw/25;
+ if(f.body&&q.includes("suv")&&f.body!=="SUV")score-=30;
+ return score;
+}
+async function stockMatches(input,index,prior,seen,state){
+ if(!index)return [];
+ const f=input.filters;
+ const models=index.models.filter(c=>allowedMake(c,f)&&allowedName(c,f)&&!seen.has(familyOf(c)));
+ if(!models.length)return [];
+ const pinned=f.modelNames||f.model;
+ if(models.length===1&&pinned)state.stockPage=models[0].page;
+ const represented=new Set((prior?.cars||[]).filter(c=>!c.difference).map(familyOf));
+ const candidates=[],links=new Set();
+ const add=(entry,offer)=>{
+   if(links.has(offer.url)||f.budget&&offer.hintPrice>f.budget)return;
+   links.add(offer.url);
+   const score=priorityForOffer(entry,offer,input)-(represented.has(familyOf(entry))?60:0);
+   candidates.push({entry,offer,score});
+ };
+ for(const m of models)for(const offer of m.offers)add(m,offer);
+ // For a specific model, also look up other versions beyond the low-price
+ // samples in the summary, on the public product page itself.
+ if(models.length===1&&(pinned||models[0].offers.length===0)){
+   const m=models[0];
+   state.stockPage=m.page;
+   const expanded=await stockRead(m.page,s=>modelOffers(s,m),900000);
+   for(const offer of expanded||[])add(m,offer);
+ }
+ candidates.sort((a,b)=>b.score-a.score||(a.offer.hintPrice||Infinity)-(b.offer.hintPrice||Infinity));
+ // Prefer different vehicles over several dealers listing the same trim.
+ const queue=[],chosen=new Set(),editions=new Set();
+ const covered=new Set();
+ for(const kind of ["make","model","version","other"]){
+   const names=new Set();
+   for(const x of candidates){
+     const key=familyOf(x.entry),trim=key+"|"+normalized(x.offer.title);
+     if(chosen.has(x)||kind==="make"&&(names.has(x.entry.brand)||x.score<candidates[0].score-8)||kind==="model"&&covered.has(key)||kind!=="other"&&editions.has(trim))continue;
+     names.add(x.entry.brand);covered.add(key);
+     queue.push(x);chosen.add(x);names.add(key);editions.add(trim);
+     if(queue.length>=6)break;
+   }
+   if(queue.length>=6)break;
+ }
+ const list=[];
+ for(let i=0;i<queue.length;i+=3){
+   if(stockPause>Date.now()||remainingRequestMs(state)<=REQUEST_SAFETY_BUFFER_MS+8200)break;
+   const chunk=await Promise.all(queue.slice(i,i+3).map(({entry,offer})=>
+     stockRead(offer.url,s=>stockDetail(s,entry,offer),600000)));
+   for(const car of chunk){
+     if(!car||!freshDate(car.asOf,4)||!matchesFilters(car,f))continue;
+     list.push(car);
+     represented.add(familyOf(car));
+   }
+   if(represented.size>=3&&(!prior||prior.exactCount===3||list.length>=3-prior.exactCount)||pinned&&models.length===1&&list.some(c=>c.power&&c.image))break;
+ }
+ state.stockNext=list.length>0&&represented.size>=3&&candidates.some(x=>!represented.has(familyOf(x.entry)));
+ return list;
+}
+function publicOptions(index){
+ const rows=new Map();
+ for(const c of [...BUNDLED,...(index?.models||[])]){
+   const brand=canonicalizeBrand(c.brand);
+   if(!rows.has(brand))rows.set(brand,new Set());
+   rows.get(brand).add(c.model);
+ }
+ const sk=(a,b)=>a.localeCompare(b,"sk",{numeric:true});
+ return {ok:true,asOf:index?.asOf||null,
+   makes:[...rows].sort(([a],[b])=>sk(a,b)).map(([brand,list])=>({brand,models:[...list].sort(sk)}))};
+}
+function stockBrowseLink(f,index,state){
+ if(!index)return;
+ if(state.stockPage)return state.stockPage;
+ const url=new URL("/hladat/",STOCK_ORIGIN);
+ if(f.brand){
+   const hit=index.models.find(m=>canonBrand(m.brand)===f.brand);
+   if(!hit)return;
+   url.searchParams.set("znacka",new URL(hit.page).pathname.split("/")[1]);
+ }
+ if(f.model||f.modelNames)return;
+ for(const [key,value] of [["cena_do",f.budget],["cena_od",f.minBudget],["vykon_od",f.power&&Math.ceil(f.power)],
+     ["pohon",f.drive==="4x4"?"4x4":""],["palivo",({"Benzín":"benzin","Diesel":"diesel",Hybrid:"hybrid","Plug-in hybrid":"plug-in-hybrid","Elektrické":"elektro"})[f.fuel]],
+     ["prevodovka",f.transmission?/automat/i.test(f.transmission)?"automat":"manual":""]])
+   if(value)url.searchParams.set(key,String(value));
+ return url.href;
+}
+
+// A paid web provider is optional. Only errors relating to the vehicle
+// lookup are converted to a limited result. Authentication, RPC, bad input
+// and unexpected internal errors keep their own HTTP status.
+const unavailableCodes=new Set(["WEB_SEARCH_UNAVAILABLE","AI_UNAVAILABLE","WORLD_AI_REQUIRED",
+ "WORLD_SOURCES_DOWN","REQUEST_TIME_BUDGET_EXHAUSTED","CATALOGUE_UNAVAILABLE",
+ "AI_INVALID_JSON","AI_OUTPUT_TRUNCATED","INVALID_CAR_RESULTS","DUPLICATE_CARS"]);
+const noMatchCodes=new Set(["NO_MODELS","FILTER_NOT_VERIFIED","FILTER_VARIANT_NOT_VERIFIED",
+ "CURRENT_EU_MODELS_NOT_VERIFIED","FILTER_CANDIDATES_NOT_FOUND","FINAL_FILTER_VALIDATION_FAILED"]);
+function viewOptions(body){
+ const sort=body.sort||"recommended";
+ if(!["recommended","price","power"].includes(sort)||body.skip!=null&&(!Array.isArray(body.skip)||
+    body.skip.length>1000||body.skip.some(x=>typeof x!=="string"||x.length>240||!/^[a-z0-9 ]+$/.test(x))))
+   throw new HttpError("Skontroluj poradie výsledkov.",400,"INVALID_FILTERS");
+ return {sort,skip:[...new Set(body.skip||[])]};
+}
+function filterHints(input,pool){
+ const f=input.filters;
+ if(!input.structured||input.naturalLanguage||input.skip?.length||f.availability==="stock")return [];
+ const keys=Object.keys(input.structured).filter(k=>["budget","minBudget","power","maxPower","trunk","seats","year","length",
+   "drive","body","fuel","transmission","minRange","minTow","maxConsumption","avoid","model","brand"].includes(k));
+ if(keys.length<2)return [];
+ const found=[];
+ for(const k of keys){
+   const filters={...f};
+   delete filters[k];
+   if(k==="model")delete filters.modelNames;
+   const models=new Set();
+   for(const c of pool){
+     if(matchesFilters(c,filters))models.add(familyOf(c));
+     if(models.size===3)break;
+   }
+   if(models.size)found.push({field:k,hits:models.size});
+   if(found.length>=3)break;
+ }
+ return found.sort((a,b)=>b.hits-a.hits).map(x=>x.field);
+}
+function emptySet(input,state,reason){
+ const limited=state.stockUnavailable||state.exhausted?.size>0||unavailableCodes.has(reason)||state.worldWebError||
+     !input.filters.availability&&[...creditPause.keys()].some(pausedForCredits);
+ return {outcome:"empty",exactCount:0,cars:[],sources:[],hasMore:false,coverage:limited?"limited":"catalogue",
+   suggestions:filterHints(input,state.filterPool||[]),
+   message:input.skip?.length?"Ďalšie zhody sme nenašli.":limited?
+    "V dostupných ponukách sme nenašli zhodu.":"Skús zmeniť niektorý z filtrov."};
+}
+async function marketSearch(input,similar,state){
+ const stockOnly=input.filters.availability==="stock",listsOnly=input.filters.availability==="list";
+ const seen=new Set(input.skip);
+ const snapshot=freshDate(SNAPSHOT_DATE);
+ const supplier=stockOnly?[]:await supplierRows();
+ // A complete first page for plain controls needs no network round trip to
+ // the stock index. Never apply this shortcut to free text or a new page.
+ if(!stockOnly&&!listsOnly&&!input.naturalLanguage&&!seen.size&&input.sort==="recommended"&&
+    !input.filters.brand&&!input.filters.model&&snapshot){
+   const local=catalogue(input,similar,supplier);
+   if(local?.exactCount===3){
+     if(STOCK_ON)state.moreUrl=stockBrowseLink(input.filters,{models:[]},state);
+     return local;
+   }
+ }
+ const directory=listsOnly?null:await marketIndex();
+ state.stockUnavailable=!listsOnly&&STOCK_ON&&!directory;
+ const rows=stockOnly?[]:snapshot?BUNDLED:[];
+ const base=[...supplier,...rows];
+ state.filterPool=base;
+ // Resolve once using the union of names, before ranking or paging.
+ resolveNames(input,directory||supplier.length?identityIndex([...BUNDLED,...supplier,...(directory?.models||[])]):INDEX);
+ input.resolved=true;
+ const intent=intentFor(input);
+ const early=stockOnly?null:catalogue(input,similar,supplier);
+ let matches=early;
+ const need=stockOnly||!early||!early.specific&&(
+   early.exactCount<3||seen.size>0||input.sort!=="recommended"||!!input.filters.brand||!!input.filters.brands
+ );
+ if(directory&&need&&!intent.unsupported){
+   const fresh=await stockMatches(input,directory,early,seen,state);
+   if(fresh.length)matches=catalogue(input,similar,supplier,false,fresh);
+ }
+ if(state.stockNext&&matches?.exactCount===3)matches.hasMore=true;
+ if(directory&&!listsOnly&&!intent.unsupported)state.moreUrl=stockBrowseLink(input.filters,directory,state);
+ if(!matches&&!stockOnly&&!snapshot&&Date.now()>Date.parse(SNAPSHOT_DATE))
+   matches=catalogue(input,similar,supplier,true);
+ return matches;
+}
+async function searchSlovakia(input,body,state){
+ const quick=await marketSearch(input,body.similar===true,state);
+ state.hasLocal=!!quick;
+ const f=input.filters;
+ const noAI=!GROQ_API_KEY&&!OPENROUTER_API_KEY;
+ if(quick&&(quick.specific||quick.exactCount===3&&!quick.archive||offlineSearch(state)||noAI))return quick;
+ if(f.availability||input.skip.length||process.env.CARMATCH_WEB_LOOKUP==="0"||noAI&&!openRequest(input)&&!plainBudget(input)||
+    offlineSearch(state)&&!namedTargets(input).length&&[...creditPause.keys()].some(pausedForCredits))
+   return quick||emptySet(input,state,!f.availability&&offlineSearch(state)?"WEB_SEARCH_UNAVAILABLE":"NO_MODELS");
+ // The catalogue is usable on its own. A miss can trigger just one short
+ // discovery round, never another 85-second research cycle.
+ state.deadlineAt=Math.min(state.deadlineAt,Date.now()+REQUEST_SAFETY_BUFFER_MS+(quick?4400:9500));
+ try{
+   const online=await cachedOnline(input,state,false,null);
+   validateFilters(online.cars,f);
+   if(quick&&online.cars.length<=quick.exactCount)return quick;
+   return online;
+ }catch(e){
+   if(!unavailableCodes.has(e.code)&&!noMatchCodes.has(e.code)&&!isTimeoutError(e))throw e;
+   return quick||emptySet(input,state,isTimeoutError(e)?"REQUEST_TIME_BUDGET_EXHAUSTED":e.code);
+ }
+}
+
+
+function catalogue(input,similar,supplier=[],archive=false,stock=[]){
+ const rows=input.filters.availability!=="stock"&&(freshDate(SNAPSHOT_DATE)||archive)?BUNDLED:[];
+ const pool=[...supplier,...rows,...stock];
+ const skipped=new Set(input.skip||[]);
+ if(!input.resolved)resolveNames(input,supplier.length?identityIndex(pool):INDEX);
  const p=intentFor(input);
  if(!pool.length||p.unsupported)return null;
  const f=input.filters;
  const {budget,power,...fixed}=f;
  const choices=[],versions=new Set(),overrides=new Set();
  for(const car of pool){
-   const key=nameKey(car),id=key+"|"+car.body+"|"+normalized(car.engine)+"|"+normalized(car.trim)+"|"+car.seats+"|"+car.drivetrain+"|"+car.transmission+"|"+car.fuel+"|"+car.power;
+   if(skipped.has(familyOf(car)))continue;
+   const key=nameKey(car),id=key+"|"+(car.stock?car.priceSource:"")+"|"+car.body+"|"+normalized(car.engine)+"|"+normalized(car.trim)+"|"+car.seats+"|"+car.drivetrain+"|"+car.transmission+"|"+car.fuel+"|"+car.power;
    if(versions.has(id))continue;
    versions.add(id);
    if(supplier.length){
      if(car.supplier)overrides.add(key);
-     else if(overrides.has(key))continue;
+     else if(!car.stock&&overrides.has(key))continue;
    }
    try{validateFilters([car],fixed)}catch(e){if(e.code==="FILTER_NOT_VERIFIED")continue;throw e}
    const amount=parseNumeric(car.price),kw=parsePowerKw(car.power);
-   if(!amount||!kw||!car.priceSource)continue;
+   if(!amount||!car.priceSource||!kw&&(!car.stock||power||input.sort==="power"))continue;
    const over=budget&&amount>budget,under=power&&kw<power;
    if((over||under)&&(!similar||over&&under||over&&amount>budget*1.35||under&&kw<power*.75))continue;
    const difference=over?{field:"budget",value:+(amount-budget).toFixed(2)}:under?{field:"power",value:kw}:null;
    const order=over?amount/budget:under?1+(power-kw)/power:0;
-   const family=key.replace(/ (?:kombi|touring(?: sports)?|sedan|hatchback|sportswagon|cabrio|fastback|kupe|electric|stepway)$/,"");
-   choices.push({car,key:family,difference,order,amount,score:preference(car,p,amount,kw)});
+   let score=preference(car,p,amount,kw||0);
+   if(car.stock)score-=Number(!kw)*15+Number(!car.image&&!gallery[car.name])*4;
+   if(input.sort==="price")score=-amount;
+   if(input.sort==="power")score=kw;
+   choices.push({car,key:familyOf(car),difference,order,amount,score});
  }
  choices.sort((a,b)=>a.order-b.order||b.score-a.score||a.amount-b.amount||a.key.localeCompare(b.key));
  if(!choices.length||choices[0].difference)return null;
  // With an upper price only, show multiple price levels within the limit.
- const priceRange=budget&&!p.priceFirst&&!p.performance&&!p.comfort&&!p.economy&&!p.city&&!p.space&&
+ const priceRange=(!input.sort||input.sort==="recommended")&&budget&&!p.priceFirst&&!p.performance&&!p.comfort&&!p.economy&&!p.city&&!p.space&&
    !f.modelNames&&!f.model&&Object.keys(f).every(k=>["budget","minBudget","avoid"].includes(k));
  const cars=[],sources=[],names=new Set(),makes=new Set();
  while(cars.length<3){
@@ -5632,9 +6166,9 @@ function catalogue(input,similar,supplier=[],archive=false){
      next.sort((a,b)=>a.order-b.order||Math.abs(a.amount-target)-Math.abs(b.amount-target));
    }
    const best=next[0];
-   const pick=(!p.priceFirst&&next.find(x=>x.order===best.order&&!makes.has(x.car.brand)&&x.score>=best.score-3))||best;
+   const pick=(!p.priceFirst&&(!input.sort||input.sort==="recommended")&&next.find(x=>x.order===best.order&&!makes.has(x.car.brand)&&x.score>=best.score-3))||best;
    names.add(pick.key);makes.add(pick.car.brand);
-   const c={...(pick.car.image?pick.car:illustrated(pick.car)),difference:pick.difference,marketStatus:"catalogue",currentModelVerified:false,sourceIds:[]};
+   const c={...(pick.car.image?pick.car:illustrated(pick.car)),family:pick.key,difference:pick.difference,marketStatus:"catalogue",currentModelVerified:false,sourceIds:[]};
    if(!c.imageCandidates&&c.image)c.imageCandidates=[{url:c.image,source:c.photoSource,illustration:true}];
    const urls=new Set();
    for(const [title,url] of [["Cena",c.priceSource],["Model",c.officialUrl],["Technické údaje",c.tech],["Ďalšie podklady",c.equipmentUrl]]){
@@ -5645,7 +6179,9 @@ function catalogue(input,similar,supplier=[],archive=false){
    cars.push(c);
  }
  const dates=[...new Set(cars.map(c=>c.asOf))];
- return {cars,sources,outcome:"catalogue",snapshot:dates.length===1?dates[0]:null,archive,
+ const total=new Set(choices.filter(x=>!x.difference).map(x=>x.key)).size;
+ const hasMore=choices.some(x=>!x.difference&&!names.has(x.key));
+ return {cars,sources,outcome:"catalogue",hasMore,total,snapshot:dates.length===1?dates[0]:null,archive,
    specific:!!(f.modelNames||f.model),exactCount:cars.filter(c=>!c.difference).length};
 }
 
@@ -5848,10 +6384,14 @@ async function globalSearch(input,state,exact){
 
 export default async function handler(req, res) {
   res.setHeader?.("Cache-Control","private, no-store");
-  res.setHeader?.("Cache-Control","private, no-store");
+  if(req.method==="GET"&&new URL(req.url||"/","https://localhost").searchParams.get("options")==="1"){
+    const index=await marketIndex();
+    res.setHeader?.("Cache-Control","public, max-age=300, s-maxage=900, stale-while-revalidate=900");
+    return json(res,200,publicOptions(index));
+  }
   if (req.method === "GET" && new URL(req.url || "/", "https://localhost").searchParams.get("health") === "1") {
     res.setHeader("Cache-Control", "no-store");
-    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v73",catalogue:inventoryInfo });
+    return json(res, 200, { ok: true, unlimited, dailyLimit, backendVersion: "v74",catalogue:inventoryInfo,stockEnabled:STOCK_ON });
   }
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
@@ -5863,7 +6403,7 @@ export default async function handler(req, res) {
   let remaining = null;
 
   trace("CARMATCH AI: runtime configuration", {
-    unlimited, dailyLimit, backendVersion: "v73",
+    unlimited, dailyLimit, backendVersion: "v74",
     requestBudgetMs: REQUEST_BUDGET_MS,
     supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_API_KEY),
     groqConfigured: Boolean(GROQ_API_KEY),
@@ -5881,9 +6421,9 @@ export default async function handler(req, res) {
     const exact=world&&requestBody.model?{brand:cleanString(requestBody.make,80),model:cleanString(requestBody.model,90)}:null;
     if(world&&((!!requestBody.make!==!!requestBody.model)||(exact&&(!exact.brand||!exact.model))))throw new HttpError("Vyplň značku aj model.",400,"INVALID_FILTERS");
     const input=normalizeInput(exact?{...requestBody,naturalLanguage:"Detail vozidla"}:requestBody);
+    if(!world)Object.assign(input,viewOptions(requestBody));
     const worldBackup=world&&!exact&&!requestBody.compareCatalogues?catalogue(input,requestBody.similar===true):null;
-    if(world&&!exact&&!worldBackup&&!GROQ_API_KEY&&!OPENROUTER_API_KEY)throw new HttpError("Zadaj konkrétny model.",503,"WORLD_AI_REQUIRED");
-    let quick=null;
+    const needsWorldSource=world&&!exact&&!worldBackup&&!GROQ_API_KEY&&!OPENROUTER_API_KEY;
     state.world=world;
     state.worldBackup=!!worldBackup;
     const compare=requestBody.compareCatalogues===true;
@@ -5906,48 +6446,29 @@ export default async function handler(req, res) {
     consumed = quota.consumed;
     remaining = quota.remaining;
 
-    if(!world&&!compare){
-      const supplier=await supplierRows();
-      quick=catalogue(input,requestBody.similar===true,supplier);
-      if(!quick&&!freshDate(SNAPSHOT_DATE)&&Date.now()>Date.parse(SNAPSHOT_DATE)){
-        quick=catalogue(input,requestBody.similar===true,supplier,true);
-      }
-      state.hasLocal=!!quick;
-      if(quick&&(!quick.specific&&quick.exactCount<3||quick.archive))
-        state.deadlineAt=Math.min(state.deadlineAt,Date.now()+REQUEST_SAFETY_BUFFER_MS+6500);
-    }
     let result;
-    if(worldBackup&&((offlineSearch(state)&&input.filters.budget)||(!GROQ_API_KEY&&!OPENROUTER_API_KEY))){
+    if(!world&&!usePool){
+      result=await stockPhotos(await searchSlovakia(input,requestBody,state));
+      if(state.moreUrl)result={...result,moreUrl:state.moreUrl};
+    }else if(needsWorldSource){
+      result=emptySet(input,state,"WORLD_AI_REQUIRED");
+    }else if(worldBackup&&((offlineSearch(state)&&input.filters.budget)||(!GROQ_API_KEY&&!OPENROUTER_API_KEY))){
       result=worldBackup;
-    }else if(quick&&(quick.specific||quick.exactCount===3&&!quick.archive||offlineSearch(state)||!GROQ_API_KEY&&!OPENROUTER_API_KEY))result=quick;
-    else {
-      try {
-        if(!world&&!usePool&&!GROQ_API_KEY&&!OPENROUTER_API_KEY&&!openRequest(input)&&!plainBudget(input))
-          throw new HttpError("V katalógu chýba zodpovedajúci model.",422,"NO_MODELS");
+    }else{
+      try{
         result=!world&&usePool?await catalogueComparison(input,state):await cachedOnline(input,state,world,exact);
-        if(!world){
-          validateFilters(result.cars,input.filters);
-          if(quick&&result.outcome==="verified"&&result.cars.length<=quick.exactCount)result=quick;
-        }
-      } catch(err){
-        const unavailable=((SERPER_API_KEY||TAVILY_API_KEY)&&offlineSearch(state))||state.worldWebError;
-        if(worldBackup&&["NO_MODELS","WORLD_SOURCES_DOWN","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","WEB_SEARCH_UNAVAILABLE"].includes(err.code)){
-          result=worldBackup;
-          trace("CARMATCH AI: world catalogue fallback",{reason:err.code,exactCount:result.exactCount});
-        }else if(world&&unavailable&&err.code==="NO_MODELS"){
-          throw new HttpError("Vyhľadávanie je dočasne obmedzené.",503,"WORLD_SOURCES_DOWN");
-        }else{
-          if(!quick||err instanceof HttpError&&err.statusCode<422)throw err;
-          result=quick;
-        }
+        if(!world)validateFilters(result.cars,input.filters);
+      }catch(err){
+        if(worldBackup&&["NO_MODELS","WORLD_SOURCES_DOWN","AI_UNAVAILABLE","REQUEST_TIME_BUDGET_EXHAUSTED","WEB_SEARCH_UNAVAILABLE"].includes(err.code))result=worldBackup;
+        else if(unavailableCodes.has(err.code)||err.code==="NO_MODELS"&&(state.worldWebError||state.exhausted?.size||[...creditPause.keys()].some(pausedForCredits)))
+          result=emptySet(input,state,err.code);
+        else throw err;
       }
     }
     if(world&&result.outcome==="world")result=completeWorld(result,worldBackup);
-    if(!result.outcome){
-      result={...result,cars:result.cars.map(illustrated)};
-
-    }
-    const partial=result.outcome==="catalogue"?result.exactCount<3||result.archive:result.outcome==="verified"?result.cars.length<3||result.cars.some(c=>!c.imageCandidates?.length):world?
+    if(!result.outcome)result={...result,cars:result.cars.map(illustrated)};
+    const partial=result.outcome==="empty"?true:result.outcome==="catalogue"?result.exactCount<3||result.archive||
+       result.cars.some(c=>c.stock&&(!parsePowerKw(c.power)||!c.imageCandidates?.length)):result.outcome==="verified"?result.cars.length<3||result.cars.some(c=>!c.imageCandidates?.length):world?
       result.exactCount<3||result.cars.length<(exact?1:3)||result.cars.some(c=>!c.imageCandidates?.length||!(c.power||c.price||c.lengthMm||c.engine||c.body||c.production)):
       !!result.expanded||result.cars.some(c=>!c.imageCandidates?.length||!parsePowerKw(c.power)||!parseNumeric(c.price)||!c.priceSource||!c.engine||normalized(c.engine)==="neoverene");
     let refunded=false;
@@ -5956,23 +6477,24 @@ export default async function handler(req, res) {
       refunded=(await refundSearch(token)).refunded===true;
       if(refunded&&Number.isInteger(remaining))remaining=Math.min(DAILY_LIMIT,remaining+1);
     }
-    console.info("CARMATCH AI v73",{
+    console.info("CARMATCH AI v74",{
       mode:result.outcome||"online",cars:result.cars.length,exact:result.exactCount??result.cars.length,
       elapsedMs:Date.now()-state.startedAt,aiCalls:state.aiCalls||0,refunded
     });
-    if(result.outcome)return json(res,200,{...result,remaining,refunded,unlimited,dailyLimit,backendVersion:"v73"});
+    if(result.outcome)return json(res,200,{...result,remaining,refunded,unlimited,dailyLimit,backendVersion:"v74",
+      ...(partial&&!unlimited&&!refunded?{refundError:"REFUND_UNCONFIRMED"}:{})});
     return json(res, 200, {
       cars: result.cars,
       sources: result.sources,
       remaining,
       
-      unlimited, dailyLimit, backendVersion: "v73",
+      unlimited, dailyLimit, backendVersion: "v74",
       expandedBrands:result.expanded===true,
       warning: result.warning||null,
       message:"Našli sme tri autá.",refunded
     });
   } catch (error) {
-    console.error("CARMATCH AI v73 search failed",{code:error?.code||"BACKEND_ERROR",status:Number(error?.statusCode)||500});
+    console.error("CARMATCH AI v74 search failed",{code:error?.code||"BACKEND_ERROR",status:Number(error?.statusCode)||500});
     let refund = { refunded: false };
     if (consumed && token) {
       refund = await refundSearch(token);
@@ -5991,11 +6513,11 @@ export default async function handler(req, res) {
       message,
       error: message,
       code,
-      unlimited, dailyLimit, backendVersion: "v73",
+      unlimited, dailyLimit, backendVersion: "v74",
       remaining:refund.refunded && Number.isInteger(remaining)?Math.min(DAILY_LIMIT,remaining+1):undefined,
       refunded: Boolean(refund.refunded),
       refundError: consumed && !refund.refunded ? "REFUND_UNCONFIRMED" : undefined
     });
   }
 }
-// END CARMATCH AI v73
+// END CARMATCH AI v74
