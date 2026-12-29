@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v81 · SK + EU. Single Vercel Node.js ES module.
+// CARMATCH AI v82 · SK + EU. Single Vercel Node.js ES module.
 // Only network-derived records are eligible. AI is never a vehicle data source.
 import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
@@ -1169,8 +1169,8 @@ function stockDetail(html,entry,item){
  const asOf=history?.[1]||entry.asOf;
  if(!freshDate(asOf,4))return null;
  const block=html.match(/<dl class="specs">([\s\S]{1,8000}?)<\/dl>/i)?.[1]||"";
- const specs=new Map([...block.matchAll(/<dt>([^<]{1,80})<\/dt>\s*<dd[^>]*>([^<]{1,240})<\/dd>/gi)]
-    .map(m=>[normalized(m[1]),stripHtml(m[2],160)]));
+ const specs=new Map([...block.matchAll(/<dt\b[^>]*>([\s\S]{1,160}?)<\/dt>\s*<dd[^>]*>([\s\S]{1,400}?)<\/dd>/gi)]
+    .map(m=>[normalized(stripHtml(m[1],80)),stripHtml(m[2],160)]));
  const get=k=>specs.get(k)||"";
  const rawPower=data.vehicleEngine?.enginePower;
  const kw=rawPower?.unitCode==="KWT"?rawPower.value:null;
@@ -1202,7 +1202,7 @@ function stockDetail(html,entry,item){
    if(["Benzín","Diesel"].includes(fuel)&&/\b(?:hybrid\w*|mhev|phev)\b/.test(signature))
      car.fuel=(/\bphev\b|\bplug in\b/.test(signature)?"Plug-in hybrid":"Hybrid")+" ("+fuel.toLowerCase()+")";
  }
- const body=foldQuery(data.bodyType||get("karoseria"));
+ const body=foldQuery(data.bodyType?.name||data.bodyType||get("karoseria")||get("typ karoserie"));
  if(Object.hasOwn(bodyVocabulary,body))car.body=bodyVocabulary[body];
  if(!body&&openBody.test(signature))car.body="Kabriolet";
  if(!car.body&&/\b(?:kombi|avant|touring|sportstourer|sw|combi|variant)\b/.test(normalized(data.model)))car.body="Kombi";
@@ -1218,7 +1218,9 @@ function stockDetail(html,entry,item){
  else if(/\b(?:manual\w*|\d*mt\d*|mech\w*|bvm\d*|m[4-7])\b/.test(gear))car.transmission="Manuálna";
  const year=Number(data.vehicleModelDate||get("modelovy rok"));
  if(Number.isInteger(year)&&year>=2000&&year<=new Date().getUTCFullYear()+1)car.modelYear=year;
- const seats=Number(data.numberOfSeats?.value??data.numberOfSeats??get("pocet miest"));
+ const seatText=get("pocet miest")||get("pocet sedadiel")||get("sedadla");
+ const seats=Number(data.numberOfSeats?.value??data.numberOfSeats??data.vehicleSeatingCapacity?.value??data.vehicleSeatingCapacity??
+   seatText.match(/^([1-9])(?:\s+(?:miest\w*|sedad\w*))?$/i)?.[1]);
  if(seats>=1&&seats<=9&&Number.isInteger(seats))car.seats=seats;
  else{
    const m=normalized(variant).match(/\b([2-9]) (?:miest|miestne|miestna|miestny|sedadiel)\b/);
@@ -1514,15 +1516,15 @@ function filterHints(input,pool,result,similar){
 }
 
 
-// v81. Only public, validated data and short search plans enter this cache.
+// v82. Only public, validated data and short search plans enter this cache.
 // Sessions, quotas and personalized response envelopes are always separate.
 const E=process.env;
 const digest=value=>createHash("sha256").update(String(value)).digest("hex");
-const namespace="cm81:"+digest([E.VERCEL_ENV||"local",SUPABASE_URL,E.CARMATCH_CACHE_VERSION||1].join("|")).slice(0,14)+":";
+const namespace="cm82:"+digest([E.VERCEL_ENV||"local",SUPABASE_URL,E.CARMATCH_CACHE_VERSION||1].join("|")).slice(0,14)+":";
 const redisUrl=safeHttpsUrl(E.UPSTASH_REDIS_REST_URL||E.KV_REST_API_URL);
 const redisToken=E.UPSTASH_REDIS_REST_TOKEN||E.KV_REST_API_TOKEN;
 const shared=!!(redisUrl&&redisToken);
-const ua="CarMatchAI/81 (https://carmatchai.vercel.app)";
+const ua="CarMatchAI/82 (https://carmatchai.vercel.app)";
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const dateNow=()=>new Date(Date.now()).toISOString().slice(0,10);
 let redisPause=0;
@@ -1701,7 +1703,7 @@ function feedUrls(){
  return [...new Set([E.CARMATCH_FEED_URL,...(Array.isArray(more)?more:[])].map(safeHttpsUrl).filter(Boolean))].slice(0,4);
 }
 
-// v81. The market, condition and every hard requirement are tested on a single offer.
+// v82. The market, condition and every hard requirement are tested on a single offer.
 const markets=new Set("SK AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SI ES SE".split(" "));
 const stateLabels={new:"Nové",demo:"Predvádzacie",used:"Jazdené"};
 const yearNow=()=>new Date(Date.now()).getUTCFullYear();
@@ -2325,6 +2327,42 @@ async function portalOffers(input){
 }
 
 // Resolve names against live rows, never against a shipped list of models.
+// Users may opt into offers lacking one published specification. Never
+// silently discard a known mismatch, explicit exclusion, make or model.
+const optionalSpecs=[
+ ["seats","seats","počet miest"],["trunk","trunkLiters","objem kufra"],
+ ["length","lengthMm","dĺžka vozidla"],["maxConsumption","consumptionWltp","spotreba"],
+ ["body","body","karoséria"],["drive","drivetrain","pohon"],
+ ["transmission","transmission","prevodovka"],["fuel","fuel","palivo"],
+ ["year","modelYear","modelový rok"],["minRange","rangeKm","dojazd"],
+ ["minTow","towKg","hmotnosť prívesu"]
+];
+function missingSpecOption(input,pool,similar){
+ if(input.skip?.length||intentFor(input).unsupported)return null;
+ let best=null;
+ for(const [key,field,label] of optionalSpecs){
+   if(!input.filters[key])continue;
+   const filters={...input.filters};
+   delete filters[key];
+   const reduced={...input,filters};
+   const check=makeEvaluator(reduced,similar);
+   const potential=[];
+   for(const c of pool){
+     if(c[field]!=null&&c[field]!=="")continue;
+     if(!check(c))continue;
+     potential.push(c);
+     if(potential.length===60)break;
+   }
+   if(!potential.length)continue;
+   const preview=rankOffers(reduced,similar,potential);
+   if(!preview?.cars.length)continue;
+   if(!best||best.cars.length<preview.cars.length)best={...preview,hasMore:false,omitted:key,
+     missingLabel:label,exactCount:0};
+   if(best.cars.length===3)break;
+ }
+ return best;
+}
+
 async function searchLive(input,similar){
  const state={stopAt:Date.now()+4600,checked:[],webChecked:[],attempts:0,candidates:0};
  const f=input.filters,q=modelPart(input.naturalLanguage);
@@ -2375,7 +2413,14 @@ async function searchLive(input,similar){
    const wider=rankOffers(input,true,pool);
    if(wider?.cars.length>result.cars.length)result.moreSimilar=true;
  }
- const stats={withPhotos:pool.length,aiPlan:!!plan,aiRanked:!!result.aiRanked,models:idx?.models.length||0,candidates:state.candidates,attempts:state.attempts,
+ if(!result.cars.length&&!noImages&&pool.length){
+   const preview=missingSpecOption(input,pool,similar);
+   if(preview)result.optionalPreview=preview;
+ }
+ const stats={filters:Object.keys(f).sort(),similar,missing:result.optionalPreview?.omitted||null,
+   reason:result.cars.length?"shown":noImages?"no_vehicle_photo":!received.length?"sources_empty":
+     meaning.unsupported?"unsupported":result.optionalPreview?"missing_spec":"filters",
+   withPhotos:pool.length,aiPlan:!!plan,aiRanked:!!result.aiRanked,models:idx?.models.length||0,candidates:state.candidates,attempts:state.attempts,
    validated:state.checked.length,feeds:external.length,ads:ads.length,web:state.webChecked.length,
    deadline:Date.now()>=state.stopAt-50};
  return {...result,stats,moreUrl:idx?stockBrowseLink(f,idx,state):undefined,coverage:!received.length?"limited":noImages?"photos":"online",origin:"web"};
@@ -2481,7 +2526,7 @@ function rankOffers(input,similar,pool,shortlist=null,byRow=null){
 // A result cache must never reuse another visitor's daily counter or token.
 export default async function handler(req,res){
  let limit=DAILY_LIMIT;
- const meta={plan:"Free",backendVersion:"v81-online",unlimited,dailyLimit};
+ const meta={plan:"Free",backendVersion:"v82-online",unlimited,dailyLimit};
  res.setHeader("Cache-Control","private, no-store");
  if(req.method==="GET"){
    const p=new URL(req.url||"/","https://localhost").searchParams;
@@ -2527,12 +2572,12 @@ export default async function handler(req,res){
    const partial=result.exactCount<3||result.cars.some(c=>c.stale||!c.imageCandidates?.length||!parsePowerKw(c.power));
    const refundAttempted=partial&&consumed;
    const refunded=refundAttempted?await refund():false;
-   console.info("CARMATCH v81",{ms:Date.now()-start,...stats,hits:result.cars.length,exact:result.exactCount,refunded});
+   console.info("CARMATCH v82",{ms:Date.now()-start,...stats,hits:result.cars.length,exact:result.exactCount,refunded});
    return json(res,200,{...result,...meta,remaining,refunded,...(refundAttempted&&!refunded?{refundError:"REFUND_UNCONFIRMED"}:{})});
  }catch(e){
    const refunded=await refund(),status=e instanceof HttpError?e.statusCode:500;
    const code=e instanceof HttpError?e.code:"INTERNAL";
-   console.error("CARMATCH v81",{status,code});
+   console.error("CARMATCH v82",{status,code});
    const message=status===400||status===429?e.message:status===401?"Prihlás sa znova.":"Vyhľadávanie je dočasne nedostupné.";
    return json(res,status,{...meta,code,message,refunded,remaining});
  }
