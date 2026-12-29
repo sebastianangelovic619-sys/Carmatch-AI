@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v78
+// CARMATCH AI v79
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -323,6 +323,7 @@
     if(sub.length)body.append(node("small","",sub.join(" · ")));
     const amount=price(c.price)||(/^\d+ (USD|GBP|JPY|CAD|AUD|CNY|INR|KRW|CHF|£)$/.test(c.price)?number(parseInt(c.price))+" "+c.price.split(" ")[1]:null);
     if(amount)body.append(node("div","price",amount));
+    if(!c.stock&&c.priceNote)body.append(node("p","card-subtitle",c.priceNote));
     if(c.stale)body.append(node("strong","old-price","Posledná známa cena · "+new Date(c.checkedAt).toLocaleString("sk-SK",{dateStyle:"short",timeStyle:"short",timeZone:"Europe/Bratislava"})));
     const desc=[({used:"Jazdené",new:"Nové",demo:"Predvádzacie"})[c.condition],c.productionYear?"Výroba "+c.productionYear:"",
       Number.isInteger(c.mileageKm)?number(c.mileageKm)+" km":""].filter(Boolean);
@@ -344,7 +345,7 @@
       ["0 – 100 km/h",unit(c.sprint," s")],["Najvyššia rýchlosť",unit(c.maxKmh," km/h")],["Emisie CO₂",unit(c.co2," g/km")],
       ["Nádrž",unit(c.tankL," l")],["Brzdený príves",unit(c.towKg," kg")],["Po sklopení sedadiel",unit(c.foldedL," l")],
       ["Kufor verzie so 6 alebo 7 miestami",unit(c.catalogueBootLiters," l")]]);
-    for(const text of [c.priceNote,c.trunkNote,c.maintenance])if(known(text))d.append(node("p","",text));
+    for(const text of [c.stock&&c.priceNote,c.trunkNote,c.maintenance])if(known(text))d.append(node("p","",text));
     if(d.childElementCount>1)body.append(d);
     const urls=new Set();
     function add(url,text){if(url&&!urls.has(url)){link(links,url,text);urls.add(url)}}
@@ -364,10 +365,10 @@
     const sources=new Map((data.sources||[]).map(s=>[s.id,s]));
     results.replaceChildren(...data.cars.map((c,i)=>card(c,i,sources,!data.snapshot)));
     const empty=data.outcome==="empty";
-    $("resultsTitle").textContent=empty?"Bez zhody":data.exactCount===0?"Najbližšie alternatívy":data.cars.length===1?"Vybraný model":
+    $("resultsTitle").textContent=empty?(data.coverage==="limited"?"Ponuky sú nedostupné":"Bez zhody"):data.exactCount===0?"Najbližšie alternatívy":data.cars.length===1?"Vybraný model":
       data.exactCount<data.cars.length?"Zhody a alternatívy":data.specific?"Verzie modelu":index?"Ďalšie modely":"Tvoje porovnanie";
     $("resultNotice").textContent=empty?
-      (data.coverage==="limited"?"Ponuky sú dočasne nedostupné. Skús to o chvíľu.":"V dostupných ponukách sme nenašli zhodu."):
+      (data.coverage==="limited"?"Skús to znova o chvíľu.":"V dostupných ponukách sme nenašli zhodu."):
       (data.cars.some(c=>c.stale)?"Výber zahŕňa posledné známe ceny.":"Online ponuky")+(data.snapshot&&!data.cars.some(c=>c.stale)?" · "+displayDate(data.snapshot):"");
     const suggestions=$("suggestions");
     suggestions?.replaceChildren();
