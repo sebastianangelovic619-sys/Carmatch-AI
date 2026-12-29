@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v80
+// CARMATCH AI v81
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -296,7 +296,7 @@
       for(const c of checked)if(c&&!seen.has(c.family)){accepted.push(c);seen.add(c.family)}
     }
     const dates=new Set(accepted.map(c=>c.asOf));
-    return {...data,cars:accepted,reserve:[],exactCount:accepted.filter(c=>!c.difference).length,
+    return {...data,cars:accepted,reserve:[],exactCount:data.inspiration?0:accepted.filter(c=>!c.difference).length,
       snapshot:dates.size===1?accepted[0].asOf:null,
       hasMore:!!accepted.length&&data.hasMore&&(queue.length>0||data.total>data.cars.length+reserve.length||!reserve.length),
       ...(accepted.length?{}:{outcome:"empty",coverage:"photos"})};
@@ -390,11 +390,14 @@
     const sources=new Map((data.sources||[]).map(s=>[s.id,s]));
     results.replaceChildren(...data.cars.map((c,i)=>card(c,i,sources,!data.snapshot)));
     const empty=data.outcome==="empty";
-    $("resultsTitle").textContent=empty?(["limited","photos"].includes(data.coverage)?"Skús vyhľadávanie znova":"Uprav výber"):data.exactCount===0?"Najbližšie alternatívy":data.cars.length===1?"Vybraný model":
+    $("resultsTitle").textContent=empty?(["limited","photos"].includes(data.coverage)?"Skús vyhľadávanie znova":"Uprav výber"):data.inspiration?"Na inšpiráciu":data.exactCount===0?"Najbližšie alternatívy":data.cars.length===1?"Vybraný model":
       data.exactCount<data.cars.length?"Zhody a alternatívy":data.specific?"Verzie modelu":index?"Ďalšie modely":"Tvoje porovnanie";
     $("resultNotice").textContent=empty?
       (["limited","photos"].includes(data.coverage)?(data.coverage==="photos"?"Chýba dostupná fotka konkrétneho vozidla.":"Ponuky sa teraz nepodarilo načítať."):data.moreSimilar?"K dispozícii sú aj alternatívy.":data.suggestions?.length?"Skús jednu z týchto zmien.":"Skús rozšíriť výber značiek alebo upraviť filtre."):
       (data.cars.some(c=>c.stale)?"Výber zahŕňa posledné známe ceny.":data.aiRanked?"Výber podľa AI":"Online ponuky")+(data.snapshot&&!data.cars.some(c=>c.stale)?" · "+displayDate(data.snapshot):"");
+    if(!empty&&data.inspiration)$("resultNotice").textContent="Skús doplniť cenu, značku alebo typ auta.";
+    else if(!empty&&data.partialText)$("resultNotice").textContent="Použili sme rozpoznané požiadavky a vyplnené filtre.";
+    if(data.corrections?.length)$("resultNotice").textContent+=" · "+data.corrections.join(", ");
     const suggestions=$("suggestions");
     suggestions?.replaceChildren();
     if(suggestions&&data.moreSimilar&&$("similar")&&!$("similar").checked){
