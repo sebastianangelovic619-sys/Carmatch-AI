@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v80 · SK + EU. Single Vercel Node.js ES module.
+// CARMATCH AI v81 · SK + EU. Single Vercel Node.js ES module.
 // Only network-derived records are eligible. AI is never a vehicle data source.
 import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
@@ -259,7 +259,7 @@ function normalizeInput(body) {
   if(explicit.body)delete filters.excludedBodies;
   if(inferred.avoid&&explicit.avoid)filters.avoid=[...new Set([inferred.avoid,explicit.avoid])].join(", ");
   if(/^(pick ?up|pik ?ap)$/.test(normalized(filters.body)))filters.body="Pickup";
-  if(filters.body==="Pickup"&&/\brodinn\w*\b/.test(normalized(naturalLanguage))&&!filters.seats)filters.seats=5;
+  
   if(openBody.test(normalized(filters.body)))filters.body="Kabriolet";
   const brand=namedPreference(naturalLanguage,filters);
   if(brand)filters.brand=brand;
@@ -836,7 +836,7 @@ function deriveLimits(input,explicit){
  if(!explicit.seats){
    const seats=q.match(/\b(\d{1,2})\s*(?:osob\w*|miest\w*|sedad\w*|ludi|lud\w*|pasazier\w*)\b/);
    if(seats)f.seats=+seats[1];
-   if(!f.seats&&/\b(?:rodinn\w*|pre rodinu)\b/.test(q))f.seats=5;
+
  }
  if(/\b(?:premiov\w*|premium|luxusn\w*)\b/.test(q)&&!/\b(?:nie|bez|nechcem) (?:premiov|luxusn)/.test(q))f.premium=true;
  if(!explicit.length&&!f.length){
@@ -1024,7 +1024,10 @@ function resolveNames(input,index){
    }
    if(!after||after.length<2||/^(?:od|do|za|na|nad|pod|so|pre|bez|nie|okrem|ale|alebo|iba|len|aj|max\w*|min\w*|aspon|nov\w*|o?jazden\w*|predvadzac\w*|nad|ro[dk]\w*|vys\w*|velk\w*|pohon\w*|aut\w*|sport\w*|uspor\w*|lacn\w*|mens\w*|luxus\w*|vykon\w*|cen\w*|model\w*|\d{1,2}|\d+(?:k|kw|eur|miest\w*)|20\d\d)$/.test(after))continue;
    if([bodyVocabulary,fuelVocabulary,driveVocabulary].some(d=>Object.hasOwn(d,after))||["manual","automat"].includes(after)||index.makes.some(([k])=>k===after))continue;
-   if(!input.forceBrand)f.model=after;
+   if(!input.forceBrand&&!/^(?:neviem|hocico|nejak|prosim|hladam|nieco|vyber|porad|chcem|najdi|skus|akekolvek|hocijak|lacn|drahs|pekne|dobre|spolahliv)/.test(after)){
+     if(/^(?:[bcdfghjklmnpqrstvwxz]{5,}\d*|([a-z])\1{2,}\d*|[a-z]{5,}\d{4,})$/.test(after))input.noisy=true;
+     else f.model=after;
+   }
    break;
  }
 }
@@ -1039,7 +1042,7 @@ function intentFor(input){
  const unsupported=/\b(?:veteran\w*|motork\w*|nakladn\w*|vodik\w*|cng|karavan\w*|dodavk\w*)\b/.test(q);
  const unexplained=/\b(?!(?:v6|v8|v10|v12|r6|r8|v4|v3|eur\d+|do\d+|nad\d+|max\d+|od\d+|aspon\d+|min\d+|co2|euro\d+|mpv\d+|suv\d+|4x4|4x2|4wd)\b)[a-z]{1,6}\d{1,4}[a-z]?\b/.test(q)&&!(f.modelNames||f.badges||f.model||f.layout);
  const meaningful=Object.keys(f).length||performance||economy||city||space||comfort||priceFirst||/\b(?:auto|auta|vozidl\w*|automobil\w*)\b/.test(q);
- return {performance,economy,city,space,comfort,priceFirst,unsupported:unsupported||unexplained||!meaningful};
+ return {performance,economy,city,space,comfort,priceFirst,unsupported,unexplained,inspiration:!meaningful};
 }
 function preference(c,p,amount,kw){
  if(p.priceFirst)return -amount;
@@ -1050,7 +1053,7 @@ function preference(c,p,amount,kw){
    score+=fuelKind(c.fuel)==="Elektrické"?9:usage?18-2*usage:0;
  }
  if(p.city)score+=c.lengthMm?(4700-c.lengthMm)/75:c.body==="Hatchback"?6:0;
- if(p.space)score+=(c.trunkLiters||0)/130+Math.min(2,(c.seats||5)-5)+(c.comfort?1:0);
+ if(p.space)score+=(c.trunkLiters||0)/130+(c.seats?c.seats>=5?4+Math.min(2,c.seats-5):-8:0)+(c.comfort?1:0);
  if(p.comfort)score+=(premiumMakes.has(canonBrand(c.brand))?4:0)+(/automat/i.test(c.transmission)?1:0)+(c.comfort?2:0);
  return score;
 }
@@ -1121,6 +1124,35 @@ function jsonLD(html,type){
  }
  return null;
 }
+function listingPhoto(section,name){
+ if(!name||/ilustra[čc]n|placeholder|generick/i.test(section))return "";
+ for(const [tag] of section.matchAll(/<img\b[^>]{1,2500}>/gi)){
+   const href=safeHttpsUrl(attr(tag,"src"));
+   if(!href||normalized(attr(tag,"alt"))!==normalized(name)||rejectedPhotoText(href))continue;
+   const u=new URL(href);
+   if(u.origin==="https://foto.skladoveauta.sk"&&/^\/sk\/cars\/[\w/-]+\.(?:webp|jpe?g|png)$/i.test(u.pathname))return href;
+ }
+ return "";
+}
+function relatedOffers(html,model){
+ const offers=[];
+ for(const [,section] of html.matchAll(/<article\b[^>]{0,150}class=["']card["'][^>]{0,300}>([\s\S]{1,12000}?)<\/article>/gi)){
+   const a=section.match(/<a\b[^>]{1,1500}>/i)?.[0]||"";
+   const url=stockUrl(attr(a,"href"),"detail");
+   if(!url.startsWith(model.page))continue;
+   const title=attr(a,"aria-label");
+   const image=listingPhoto(section,title);
+   if(!image||!brandMatchesText(model.brand,title)||!modelMatchesText(model.model,title))continue;
+   offers.push({url,title,image});
+   if(offers.length>=12)break;
+ }
+ return offers;
+}
+function stockRecord(html,entry,item){
+ const car=stockDetail(html,entry,item);
+ return car?{...car,related:relatedOffers(html,entry),recordTitle:jsonRecords(html).find(x=>x.url===item.url)?.name}:null;
+}
+
 function stockDetail(html,entry,item){
  const data=jsonRecords(html).find(c=>[c["@type"]].flat().includes("Car")&&c.url===item.url);
  const offer=data?.offers,price=offer?.priceSpecification;
@@ -1215,6 +1247,8 @@ function stockDetail(html,entry,item){
  // JSON-LD images can be URL strings or ImageObject records.
  const images=[];
  const candidates=(Array.isArray(data.image)?data.image:[data.image]).slice(0,30);
+ const media=html.match(/<div class="detail__media">([\s\S]{1,11000}?)<div class="detail__main">/i)?.[1];
+ if(media&&item.url.startsWith(STOCK_ORIGIN+"/")&&!/<article\b/i.test(media))candidates.push(listingPhoto(media,data.name));
  for(const raw of candidates){
    const urls=typeof raw==="string"?[raw]:[raw?.contentUrl,raw?.url];
    for(const value of urls){
@@ -1241,8 +1275,8 @@ async function marketIndex(){
 }
 function modelOffers(html,model){
  const list=jsonLD(html,"ItemList")?.itemListElement;
- if(!Array.isArray(list))return null;
- const extra=[];
+ const extra=relatedOffers(html,model);
+ if(!Array.isArray(list))return extra.length?extra:null;
  for(const a of list.slice(0,40)){
    const url=stockUrl(a.url,"detail");
    if(url.startsWith(model.page))extra.push({url,title:cleanString(a.name,180)});
@@ -1329,8 +1363,9 @@ async function stockMatches(input,index,prior,seen,state,similar=false){
  const pinned=f.modelNames||f.model;
  if(models.length===1&&pinned)state.stockPage=models[0].page;
  const represented=new Set((prior?.cars||[]).filter(c=>!c.difference).map(familyOf));
- const candidates=[],links=new Set();
+ const candidates=[],links=new Set(),hints=new Map();
  const add=(entry,offer)=>{
+   if(offer.image)hints.set(offer.url,offer);
    if(links.has(offer.url))return;
    links.add(offer.url);
    const score=priorityForOffer(entry,offer,input)+aiScore(entry,input)-(represented.has(familyOf(entry))?60:0);
@@ -1345,6 +1380,7 @@ async function stockMatches(input,index,prior,seen,state,similar=false){
    const expanded=await stockRead(m.page,s=>modelOffers(s,m),900000);
    for(const offer of expanded||[])add(m,offer);
  }
+ for(const c of candidates)if(hints.has(c.offer.url))c.score+=42;
  candidates.sort((a,b)=>b.score-a.score||(a.offer.hintPrice||Infinity)-(b.offer.hintPrice||Infinity));
  // Prefer different vehicles over several dealers listing the same trim.
  const queue=[],chosen=new Set(),editions=new Set();
@@ -1364,10 +1400,20 @@ async function stockMatches(input,index,prior,seen,state,similar=false){
  state.candidates=candidates.length;
  for(let i=0;i<queue.length;i+=i===0?3:6){
    if(state.stopAt<Date.now()+900)break;
-   await Promise.all(queue.slice(i,i+(i===0?3:6)).map(async({entry,offer})=>{
+   const end=i+(i===0?3:6),backups=[];
+   await Promise.all(queue.slice(i,end).map(async({entry,offer})=>{
      state.attempts++;
-     const car=await stockRead(offer.url,s=>stockDetail(s,entry,offer),300000);
-     if(!car||!freshDate(car.asOf,4)||!recent(car))return;
+     const record=await stockRead(offer.url,s=>stockRecord(s,entry,offer),300000);
+     if(!record||!freshDate(record.asOf,4)||!recent(record))return;
+     const {related,recordTitle,...car}=record;
+     for(const candidate of related||[]){
+       hints.set(candidate.url,candidate);
+       if(!car.image&&evaluate(car))backups.push({entry,offer:candidate});
+     }
+     const hint=hints.get(offer.url);
+     if(!car.image&&hint&&normalized(recordTitle)===normalized(hint.title)&&!car.stale){
+       Object.assign(car,{image:hint.image,photoScope:"vehicle",photoSource:offer.url});
+     }
      state.checked.push(car);
      if(!photosOf(car).length)return;
      const fit=evaluate(car);
@@ -1375,6 +1421,17 @@ async function stockMatches(input,index,prior,seen,state,similar=false){
      list.push(car);
      if(!fit.difference)represented.add(familyOf(car));
    }));
+   // Check at most one photo-backed replacement per family in each wave.
+   const visited=new Set(queue.slice(0,end).map(x=>x.offer.url));
+   const families=new Set(),extra=[];
+   for(const x of backups){
+     const key=familyOf(x.entry);
+     if(visited.has(x.offer.url)||families.has(key)||represented.has(key))continue;
+     visited.add(x.offer.url);families.add(key);extra.push(x);
+     if(extra.length===3)break;
+   }
+   if(extra.length)queue.splice(end,queue.length,...extra,...queue.slice(end).filter(x=>!visited.has(x.offer.url)));
+   if(queue.length>15)queue.length=15;
    if(represented.size>=(input.reserve?6:3)&&(!prior||prior.exactCount===3||list.length>=3-prior.exactCount))break;
  }
  state.stockNext=list.length>0&&represented.size>=3&&candidates.some(x=>!represented.has(familyOf(x.entry)));
@@ -1457,15 +1514,15 @@ function filterHints(input,pool,result,similar){
 }
 
 
-// v80. Only public, validated data and short search plans enter this cache.
+// v81. Only public, validated data and short search plans enter this cache.
 // Sessions, quotas and personalized response envelopes are always separate.
 const E=process.env;
 const digest=value=>createHash("sha256").update(String(value)).digest("hex");
-const namespace="cm80:"+digest([E.VERCEL_ENV||"local",SUPABASE_URL,E.CARMATCH_CACHE_VERSION||1].join("|")).slice(0,14)+":";
+const namespace="cm81:"+digest([E.VERCEL_ENV||"local",SUPABASE_URL,E.CARMATCH_CACHE_VERSION||1].join("|")).slice(0,14)+":";
 const redisUrl=safeHttpsUrl(E.UPSTASH_REDIS_REST_URL||E.KV_REST_API_URL);
 const redisToken=E.UPSTASH_REDIS_REST_TOKEN||E.KV_REST_API_TOKEN;
 const shared=!!(redisUrl&&redisToken);
-const ua="CarMatchAI/80 (https://carmatchai.vercel.app)";
+const ua="CarMatchAI/81 (https://carmatchai.vercel.app)";
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const dateNow=()=>new Date(Date.now()).toISOString().slice(0,10);
 let redisPause=0;
@@ -1644,11 +1701,104 @@ function feedUrls(){
  return [...new Set([E.CARMATCH_FEED_URL,...(Array.isArray(more)?more:[])].map(safeHttpsUrl).filter(Boolean))].slice(0,4);
 }
 
-// v80. The market, condition and every hard requirement are tested on a single offer.
+// v81. The market, condition and every hard requirement are tested on a single offer.
 const markets=new Set("SK AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SI ES SE".split(" "));
 const stateLabels={new:"Nové",demo:"Predvádzacie",used:"Jazdené"};
 const yearNow=()=>new Date(Date.now()).getUTCFullYear();
+// Bounded spelling recovery. Never rewrite numbers, short model codes or limits.
+const commonTypos=new Map(Object.entries({
+ suvcko:"SUV",suvko:"SUV",suvv:"SUV",svu:"SUV",suvy:"SUV",suvicko:"SUV",
+ combi:"kombi",kombik:"kombi",sedanov:"sedan",dizel:"diesel",dizl:"diesel",
+ benzinak:"benzín",benzym:"benzín",elektrika:"elektromobil",elektro:"elektromobil",
+ avtomat:"automat",automt:"automat",autmat:"automat",manul:"manuál",
+ rodine:"rodinné",rodiny:"rodinné",sportak:"športové",mestke:"mestské",
+ skodovku:"Škoda",shkoda:"Škoda",skdoa:"Škoda",volksvagen:"Volkswagen",bmv:"BMW",
+ nechcm:"nechcem",nechem:"nechcem",nechcen:"nechcem",nezobrazuj:"nechcem"
+}));
+const lexicon=new Map([
+ ...("kabriolet cabriolet roadster hatchback pickup liftback kombi sedan automat manuál diesel benzín hybrid elektromobil nafta športové rodinné mestské úsporné pohodlné jazdené sedadiel miest".split(" ")),
+ ...Object.keys(OFFICIAL_ROOTS).filter(k=>k.length>=5&&!k.includes(" ")).map(canonicalizeBrand)
+].map(word=>[normalized(word),word]));
+const skipSpelling=new Set("sportovy sportova sportovu rodinny rodinna rodinnu mestsky usporne usporny jazdeny jazdena skodu skody toyotu kiu daciu mazdu pohonom chcem hladam zhanam prosim vyber najdi ponukni potrebujem dobre najlepsi najlepsie nechcem vylucit okrem ziadne bez nie aspon maximalne minimalne vykon vykonom vyssi nizsi cenu ceny cenu cenou lacne velke mensie male nove novy model znacka znacky znacku kufor kufrom spotreba spotrebou motor motorom kvalitnym prevodovka pohon rodinu rodina rodinou mesto mesta meste osoby sedem styri piatich deti dveri spolahlive octavia rapid fabia scala focus leon golf swift superb espace sport cross active edition komfort vysoky vysokym manualna automaticka nizka nizkou dialnicu cesty vikendy predajcu".split(" "));
+function closeWord(a,b){
+ if(Math.abs(a.length-b.length)>1)return false;
+ let i=0;
+ while(i<a.length&&a[i]===b[i])i++;
+ if(i===a.length)return true;
+ if(a.length>b.length)return a.slice(i+1)===b.slice(i);
+ if(b.length>a.length)return b.slice(i+1)===a.slice(i);
+ return a.slice(i+1)===b.slice(i+1)||
+   a[i]===b[i+1]&&a[i+1]===b[i]&&a.slice(i+2)===b.slice(i+2);
+}
+function spelling(word,words){
+ const k=normalized(word);
+ if(!/^[a-z]{4,24}$/.test(k)||words.has(k)||skipSpelling.has(k))return word;
+ let found;
+ for(const [key,value] of words){
+   if(key.length<5||!/^[a-z]+$/.test(key)||!closeWord(k,key))continue;
+   if(found&&found!==value)return word;
+   found=value;
+ }
+ return found||word;
+}
+function repairText(raw,changes){
+ return cleanString(raw,MAX_QUERY_LENGTH)
+   .replace(/\bs\s+u\s+v\b/gi,"SUV")
+   .replace(/\b(\d+)\s*k\s+w\b/gi,"$1 kW")
+   .replace(/\b(\d+)\s*[x×]\s*(\d+)\b/gi,"$1x$2")
+   .replace(/\b(ne)\s+(chcem)\b/gi,"nechcem")
+   .replace(/\b(\d+)\s*miestn[eay]\b/gi,"$1 miest")
+   .replace(/\b(\d+)\s*(?:koní|koni)\b/gi,"$1 koní")
+   .replace(/[\p{L}\d]+/gu,word=>{
+     const k=normalized(word);
+     if(!/^[a-z]+$/.test(k))return word;
+     const fixed=commonTypos.get(k)||spelling(word,lexicon);
+     if(fixed!==word&&changes.length<4)changes.push(word+" → "+fixed);
+     return fixed;
+   });
+}
+function repairIdentities(input,index){
+ const f=input.filters;
+ const makes=new Map(index.makes.filter(([k])=>!k.includes(" ")).map(([k])=>[k,k]));
+ const models=new Map(index.models.filter(([k,keys])=>!k.includes(" ")&&
+   (!f.brand||[...keys].some(x=>x.startsWith(f.brand+" ")))).map(([k])=>[k,k]));
+ const fix=(word,dict)=>{
+   const next=spelling(word,dict);
+   if(next!==word&&input.changes.length<4)input.changes.push(word+" → "+next);
+   return next;
+ };
+ if(f.brand&&!makes.has(f.brand)&&!Object.hasOwn(OFFICIAL_ROOTS,f.brand)){
+   const repaired=canonBrand(fix(f.brand,makes));
+   if(repaired!==f.brand){
+     f.brand=repaired;
+     return repairIdentities(input,index);
+   }
+ }
+ if(f.model&&!f.model.includes(" "))f.model=fix(f.model,models);
+ input.naturalLanguage=input.naturalLanguage.replace(/[\p{L}\d]+/gu,word=>{
+   const k=normalized(word);
+   if(!/^[a-z]{4,24}$/.test(k)||makes.has(k)||models.has(k)||lexicon.has(k)||Object.hasOwn(bodyVocabulary,k))return word;
+   const make=spelling(word,makes),model=spelling(word,models);
+   if(make!==word&&model!==word)return word;
+   if(make!==word)return fix(word,makes);
+   return fix(word,models);
+ });
+}
+
 function liveFilters(body){
+ const changes=[];
+ const clean=repairText(body.naturalLanguage??body.query??body.prompt,changes);
+ if(typeof body.filters?.brand==="string"){
+   const raw=body.filters.brand;
+   const key=normalized(raw);
+   const canonical=commonTypos.get(key);
+   if(canonical&&Object.hasOwn(OFFICIAL_ROOTS,canonBrand(canonical))){
+     changes.push(raw+" → "+canonical);
+     body={...body,filters:{...body.filters,brand:canonical}};
+   }
+ }
+ body={...body,naturalLanguage:clean};
+
  const input=normalizeInput(body),f=input.filters;
  const q=normalized(input.naturalLanguage);
  if(f.condition!=null&&!Object.hasOwn(stateLabels,f.condition))throw new HttpError("Skontroluj stav vozidla.",400,"INVALID_FILTERS");
@@ -1677,7 +1827,7 @@ function liveFilters(body){
  }
  if(f.productionFrom!=null&&(!Number.isInteger(f.productionFrom)||f.productionFrom<1900||f.productionFrom>yearNow()))
    throw new HttpError("Skontroluj rok výroby.",400,"INVALID_FILTERS");
- return {...input,...viewOptions(body)};
+ return {...input,changes,...viewOptions(body)};
 }
 function photosOf(c){
  if(c.photoScope!=="vehicle"||!c.listingId||!c.dealer||!c.stock)return [];
@@ -1907,9 +2057,11 @@ async function livePage(url){
      const brand=cleanString(d?.brand?.name,70),original=cleanString(d?.model,90);
      const page=new URL("./",key).href;
      if(!brand||!original||!stockUrl(page,"model"))return null;
-     return stockDetail(html,{brand,original,model:displayModel(brand,original),page,asOf:dateNow()},{url:key});
+     return stockRecord(html,{brand,original,model:displayModel(brand,original),page,asOf:dateNow()},{url:key});
    },300000);
-   return item?[item]:[];
+   if(!item)return [];
+   const {related,recordTitle,...car}=item;
+   return [car];
  }
  return await memo("page:"+key,300,async()=>{
    const html=await publicText(key,2600000,3300);
@@ -2190,6 +2342,7 @@ async function searchLive(input,similar){
  const vendors=external.filter(c=>photosOf(c).length);
  const names=[...external,...(idx?.models||[])];
  const liveIndex=identityIndex(names);
+ repairIdentities(input,liveIndex);
  resolveNames(input,liveIndex);
  if(f.brand==="porsche"){
    const trim=(input.explicitModel?modelPart(input.explicitModel):q)
@@ -2205,7 +2358,14 @@ async function searchLive(input,similar){
  const received=[...new Set([...external,...fresh,...state.checked,...state.webChecked,...web,...ads])].filter(c=>!c.checkedAt||recent(c));
  const pool=received.filter(c=>photosOf(c).length>0);
  if(!f.modelNames&&(state.webChecked.length||ads.length))resolveNames(input,identityIndex([...names,...state.webChecked,...ads]));
+ const meaning=intentFor(input);
  const result=await chooseOffers(input,similar,pool)||{outcome:"empty",exactCount:0,hasMore:false,cars:[],sources:[]};
+ if(meaning.inspiration&&result.cars.length){
+   result.inspiration=true;
+   result.exactCount=0;
+ }
+ if(meaning.unexplained||input.noisy)result.partialText=true;
+ if(input.changes.length)result.corrections=[...new Set(input.changes)];
  if(state.stockNext&&result.exactCount===3)result.hasMore=true;
  if(input.skip.length>=117)result.hasMore=false;
  const noImages=!result.cars.length&&received.length>pool.length&&received.some(c=>
@@ -2252,7 +2412,7 @@ async function evidenceOrder(input,rows){
 async function chooseOffers(input,similar,pool){
  const shortlist=[];
  const first=rankOffers(input,similar,pool,shortlist);
- if(!first||!GROQ_API_KEY&&!OPENROUTER_API_KEY)return first;
+ if(!first||intentFor(input).inspiration||!GROQ_API_KEY&&!OPENROUTER_API_KEY)return first;
  const order=await within(1850,evidenceOrder(input,shortlist),null);
  if(!order)return first;
  const byRow=new Map(order.map((i,rank)=>[shortlist[i].row,rank]));
@@ -2321,7 +2481,7 @@ function rankOffers(input,similar,pool,shortlist=null,byRow=null){
 // A result cache must never reuse another visitor's daily counter or token.
 export default async function handler(req,res){
  let limit=DAILY_LIMIT;
- const meta={plan:"Free",backendVersion:"v80-online",unlimited,dailyLimit};
+ const meta={plan:"Free",backendVersion:"v81-online",unlimited,dailyLimit};
  res.setHeader("Cache-Control","private, no-store");
  if(req.method==="GET"){
    const p=new URL(req.url||"/","https://localhost").searchParams;
@@ -2367,12 +2527,12 @@ export default async function handler(req,res){
    const partial=result.exactCount<3||result.cars.some(c=>c.stale||!c.imageCandidates?.length||!parsePowerKw(c.power));
    const refundAttempted=partial&&consumed;
    const refunded=refundAttempted?await refund():false;
-   console.info("CARMATCH v80",{ms:Date.now()-start,...stats,hits:result.cars.length,exact:result.exactCount,refunded});
+   console.info("CARMATCH v81",{ms:Date.now()-start,...stats,hits:result.cars.length,exact:result.exactCount,refunded});
    return json(res,200,{...result,...meta,remaining,refunded,...(refundAttempted&&!refunded?{refundError:"REFUND_UNCONFIRMED"}:{})});
  }catch(e){
    const refunded=await refund(),status=e instanceof HttpError?e.statusCode:500;
    const code=e instanceof HttpError?e.code:"INTERNAL";
-   console.error("CARMATCH v80",{status,code});
+   console.error("CARMATCH v81",{status,code});
    const message=status===400||status===429?e.message:status===401?"Prihlás sa znova.":"Vyhľadávanie je dočasne nedostupné.";
    return json(res,status,{...meta,code,message,refunded,remaining});
  }
