@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v79
+// CARMATCH AI v80
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -31,7 +31,7 @@
     count();
   }
   function clearResults() {
-    stopPhotos();
+    
     pages = [];
     pageNumber = -1;
     lastInput = "";
@@ -157,14 +157,9 @@
       status("Skontroluj označené pole.", "error");
       return null;
     }
-    for (const id of ["brand","model","drive","fuel","body","style","avoidBrands","transmission","availability","condition"]) {
+    for (const id of ["brand","model","drive","fuel","body","style","avoidBrands","transmission","condition"]) {
       const value = $(id)?.value.trim()||"";
       if (value) filters[id === "avoidBrands" ? "avoid" : id] = value;
-    }
-    if(filters.availability==="list"&&["used","demo"].includes(filters.condition)){
-      $("advanced").open=true;
-      status("Pri jazdených a predvádzacích autách vyber konkrétne vozidlá alebo všetky zdroje.","error");
-      $("availability").focus();return null;
     }
     restoreQuery();
     const naturalLanguage=query.value.trim().slice(0,1000);
@@ -173,7 +168,7 @@
       query.focus();
       return null;
     }
-    return {naturalLanguage,filters,scope:"sk",sort:$("sort")?.value||"recommended",similar:$("similar")?.checked===true};
+    return {reserve:true,naturalLanguage,filters,scope:"sk",sort:$("sort")?.value||"recommended",similar:$("similar")?.checked===true};
   }
 
   function failure(message) {
@@ -219,7 +214,7 @@
         if(response.status===401)throw failure("Obnov stránku a prihlás sa znova.");
         if(data?.code==="WEB_SEARCH_UNAVAILABLE")throw failure("Ponuky sú dočasne nedostupné.");
         if(response.status===400)throw failure("Skontroluj zadanie a filtre.");
-        if(response.status===422||/^(FILTER_|CURRENT_|FINAL_FILTER)/.test(data?.code))throw failure("V ponuke sme nenašli zhodu. Skús upraviť filtre.");
+        if(response.status===422||/^(FILTER_|CURRENT_|FINAL_FILTER)/.test(data?.code))throw failure("Skús upraviť filtre.");
         throw failure(fallback);
       }
       const cars=data?.cars;
@@ -254,34 +249,64 @@
     parent.append(a);
   }
 
-  const photoJobs=new Set();
-  function stopPhotos(){for(const cancel of photoJobs)cancel();photoJobs.clear()}
-  function photo(car,wrap,actions,name){
-    wrap.hidden=true;
-    if(!car.stock||!car.dealer||!car.listingId||!Array.isArray(car.imageCandidates))return;
-    const queue=car.imageCandidates.filter(x=>x?.vehiclePhoto===true&&x.listingId===car.listingId&&
-      x.source===car.priceSource&&secure(x.url)&&secure(x.source)).slice(0,5);
-    let timer,img;
-    function cleanup(){clearTimeout(timer);if(img)img.onerror=img.onload=null}
-    function cancel(){cleanup();photoJobs.delete(cancel)}
-    function nextPhoto(){
-      cleanup();
-      const entry=queue.shift();
-      if(!entry)return cancel();
-      img=new Image();
-      img.alt=name+(car.trim?" · "+car.trim:"");
-      img.decoding="async";img.referrerPolicy="no-referrer";
-      img.onload=()=>{
-        if(img.naturalWidth<320||img.naturalHeight<160)return nextPhoto();
-        cancel();wrap.replaceChildren(img);wrap.hidden=false;
+  // Preserve the very Image element that decoded successfully for each card.
+  const readyImages=new WeakMap();
+  function loadPhoto(url,signal,ms){
+    return new Promise(resolve=>{
+      if(signal.aborted||ms<=0)return resolve(null);
+      const img=new Image();
+      const finish=ok=>{
+        clearTimeout(timer);
+        signal.removeEventListener("abort",cancel);
+        img.onload=img.onerror=null;
+        if(!ok)img.removeAttribute("src");
+        resolve(ok?img:null);
       };
-      img.onerror=nextPhoto;
-      timer=setTimeout(nextPhoto,4500);
-      img.src=secure(entry.url);
-    }
-    photoJobs.add(cancel);nextPhoto();
+      const cancel=()=>finish(false);
+      const timer=setTimeout(cancel,ms);
+      signal.addEventListener("abort",cancel,{once:true});
+      img.referrerPolicy="no-referrer";
+      img.decoding="async";
+      img.onload=()=>finish(img.naturalWidth>=320&&img.naturalHeight>=160);
+      img.onerror=cancel;
+      img.src=url;
+    });
   }
-
+  async function preparePhotos(data,signal){
+    if(!data.cars.length)return data;
+    const reserve=Array.isArray(data.reserve)?data.reserve.slice(0,3):[];
+    const queue=[...data.cars,...reserve];
+    const accepted=[],seen=new Set(),used=new Set();
+    const deadline=Date.now()+6500;
+    async function check(c){
+      if(!c?.stock||!c.listingId||!c.dealer||!c.family||!c.brand||!c.model||
+         !c.sourceIds?.some(id=>data.sources.some(s=>s.id===id&&s.url===c.priceSource))||
+         !Array.isArray(c.imageCandidates))return;
+      for(const x of c.imageCandidates.slice(0,5)){
+        if(!x?.vehiclePhoto||x.listingId!==c.listingId||x.source!==c.priceSource||!secure(x.source))continue;
+        const url=secure(x.url);
+        if(!url||used.has(url))continue;
+        used.add(url);
+        const img=await loadPhoto(url,signal,Math.min(1900,deadline-Date.now()));
+        if(img){readyImages.set(c,img);return c}
+      }
+    }
+    while(queue.length&&accepted.length<3&&!signal.aborted){
+      const checked=await Promise.all(queue.splice(0,3-accepted.length).map(check));
+      for(const c of checked)if(c&&!seen.has(c.family)){accepted.push(c);seen.add(c.family)}
+    }
+    const dates=new Set(accepted.map(c=>c.asOf));
+    return {...data,cars:accepted,reserve:[],exactCount:accepted.filter(c=>!c.difference).length,
+      snapshot:dates.size===1?accepted[0].asOf:null,
+      hasMore:!!accepted.length&&data.hasMore&&(queue.length>0||data.total>data.cars.length+reserve.length||!reserve.length),
+      ...(accepted.length?{}:{outcome:"empty",coverage:"photos"})};
+  }
+  function photo(car,wrap,actions,name){
+    const img=readyImages.get(car);
+    if(!img)throw failure("Skús vyhľadávanie znova.");
+    img.alt=name+(car.trim?" · "+car.trim:"");
+    wrap.replaceChildren(img);
+  }
   const number = n => n.toLocaleString("sk-SK", { maximumFractionDigits: 3 });
   function known(value) {
     if(typeof value==="number")return Number.isFinite(value)&&value>0;
@@ -360,18 +385,30 @@
   }
 
   function display(index){
-    stopPhotos();
+    
     const data=pages[index];
     const sources=new Map((data.sources||[]).map(s=>[s.id,s]));
     results.replaceChildren(...data.cars.map((c,i)=>card(c,i,sources,!data.snapshot)));
     const empty=data.outcome==="empty";
-    $("resultsTitle").textContent=empty?(data.coverage==="limited"?"Ponuky sú nedostupné":"Bez zhody"):data.exactCount===0?"Najbližšie alternatívy":data.cars.length===1?"Vybraný model":
+    $("resultsTitle").textContent=empty?(["limited","photos"].includes(data.coverage)?"Skús vyhľadávanie znova":"Uprav výber"):data.exactCount===0?"Najbližšie alternatívy":data.cars.length===1?"Vybraný model":
       data.exactCount<data.cars.length?"Zhody a alternatívy":data.specific?"Verzie modelu":index?"Ďalšie modely":"Tvoje porovnanie";
     $("resultNotice").textContent=empty?
-      (data.coverage==="limited"?"Skús to znova o chvíľu.":"V dostupných ponukách sme nenašli zhodu."):
-      (data.cars.some(c=>c.stale)?"Výber zahŕňa posledné známe ceny.":"Online ponuky")+(data.snapshot&&!data.cars.some(c=>c.stale)?" · "+displayDate(data.snapshot):"");
+      (["limited","photos"].includes(data.coverage)?(data.coverage==="photos"?"Chýba dostupná fotka konkrétneho vozidla.":"Ponuky sa teraz nepodarilo načítať."):data.moreSimilar?"K dispozícii sú aj alternatívy.":data.suggestions?.length?"Skús jednu z týchto zmien.":"Skús rozšíriť výber značiek alebo upraviť filtre."):
+      (data.cars.some(c=>c.stale)?"Výber zahŕňa posledné známe ceny.":data.aiRanked?"Výber podľa AI":"Online ponuky")+(data.snapshot&&!data.cars.some(c=>c.stale)?" · "+displayDate(data.snapshot):"");
     const suggestions=$("suggestions");
     suggestions?.replaceChildren();
+    if(suggestions&&data.moreSimilar&&$("similar")&&!$("similar").checked){
+      const enable=node("button","example-chip","Zobraziť aj drahšie alebo slabšie autá");
+      enable.type="button";
+      enable.onclick=()=>{if(!busy){$("similar").checked=true;resetView();findCars()}};
+      suggestions.append(enable);
+    }
+    if(suggestions&&empty&&["limited","photos"].includes(data.coverage)){
+      const retry=node("button","example-chip","Skúsiť znova");
+      retry.type="button";
+      retry.onclick=()=>{if(!busy){resetView();findCars()}};
+      suggestions.append(retry);
+    }
     for(const hint of data.suggestions||[]){
       if(!suggestions||!numeric.includes(hint.key)||!Number.isFinite(hint.value))continue;
       const el=$(hint.key);
@@ -420,20 +457,20 @@
       next.textContent=more?"Vyhľadávam…":"Ďalšie modely →";
     }
     label.textContent="Vyhľadávam…";
-    if(!more){stopPhotos();section.hidden=true;results.replaceChildren();pages=[];pageNumber=-1}
+    if(!more){section.hidden=true;results.replaceChildren();pages=[];pageNumber=-1}
     status("");
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),34000);
     try{
       const timeout=new Promise((_,reject)=>controller.signal.addEventListener("abort",
         ()=>reject(failure("Skús vyhľadávanie ešte raz.")),{once:true}));
-      const data=await Promise.race([search(more?{...input,skip}:input,controller.signal),timeout]);
+      const data=await Promise.race([search(more?{...input,skip}:input,controller.signal).then(r=>preparePhotos(r,controller.signal)),timeout]);
       usage(data.remaining,data.dailyLimit,data.plan);
       if(JSON.stringify(payload())!==submitted){status("Zadanie sa zmenilo. Spusti nové vyhľadávanie.");return}
       if(more&&data.outcome==="empty"){
         pages[pageNumber].hasMore=false;
         if (next) next.hidden=true;
-        if (nextHint) nextHint.textContent="Ďalšie zhody sme nenašli.";
+        if (nextHint) nextHint.textContent="Ďalšie ponuky s fotkou teraz nie sú k dispozícii.";
         return;
       }
       lastInput=submitted;
