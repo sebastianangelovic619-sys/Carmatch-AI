@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v81
+// CARMATCH AI v82
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -296,7 +296,7 @@
       for(const c of checked)if(c&&!seen.has(c.family)){accepted.push(c);seen.add(c.family)}
     }
     const dates=new Set(accepted.map(c=>c.asOf));
-    return {...data,cars:accepted,reserve:[],exactCount:data.inspiration?0:accepted.filter(c=>!c.difference).length,
+    return {...data,cars:accepted,reserve:[],exactCount:data.inspiration||data.omitted?0:accepted.filter(c=>!c.difference).length,
       snapshot:dates.size===1?accepted[0].asOf:null,
       hasMore:!!accepted.length&&data.hasMore&&(queue.length>0||data.total>data.cars.length+reserve.length||!reserve.length),
       ...(accepted.length?{}:{outcome:"empty",coverage:"photos"})};
@@ -384,6 +384,13 @@
     body.append(links);photo(c,frame,links,name);return a;
   }
 
+  function ensureSlot(id,parent,before,css=""){
+    if($(id))return $(id);
+    const el=node("div",css);el.id=id;
+    parent.insertBefore(el,before);return el;
+  }
+  ensureSlot("suggestions",results.parentNode,results,"examples");
+  ensureSlot("marketLink",section,null);
   function display(index){
     
     const data=pages[index];
@@ -393,13 +400,36 @@
     $("resultsTitle").textContent=empty?(["limited","photos"].includes(data.coverage)?"Skús vyhľadávanie znova":"Uprav výber"):data.inspiration?"Na inšpiráciu":data.exactCount===0?"Najbližšie alternatívy":data.cars.length===1?"Vybraný model":
       data.exactCount<data.cars.length?"Zhody a alternatívy":data.specific?"Verzie modelu":index?"Ďalšie modely":"Tvoje porovnanie";
     $("resultNotice").textContent=empty?
-      (["limited","photos"].includes(data.coverage)?(data.coverage==="photos"?"Chýba dostupná fotka konkrétneho vozidla.":"Ponuky sa teraz nepodarilo načítať."):data.moreSimilar?"K dispozícii sú aj alternatívy.":data.suggestions?.length?"Skús jednu z týchto zmien.":"Skús rozšíriť výber značiek alebo upraviť filtre."):
+      (["limited","photos"].includes(data.coverage)?(data.coverage==="photos"?"Chýba dostupná fotka konkrétneho vozidla.":"Ponuky sa teraz nepodarilo načítať."):data.moreSimilar?"K dispozícii sú aj alternatívy.":data.suggestions?.length?"Skús jednu z týchto zmien.":"Pre túto kombináciu sa nenašla ponuka s fotkou. Skús zmeniť jednu požiadavku."):
       (data.cars.some(c=>c.stale)?"Výber zahŕňa posledné známe ceny.":data.aiRanked?"Výber podľa AI":"Online ponuky")+(data.snapshot&&!data.cars.some(c=>c.stale)?" · "+displayDate(data.snapshot):"");
     if(!empty&&data.inspiration)$("resultNotice").textContent="Skús doplniť cenu, značku alebo typ auta.";
     else if(!empty&&data.partialText)$("resultNotice").textContent="Použili sme rozpoznané požiadavky a vyplnené filtre.";
     if(data.corrections?.length)$("resultNotice").textContent+=" · "+data.corrections.join(", ");
     const suggestions=$("suggestions");
     suggestions?.replaceChildren();
+    if(data.omitted&&!empty){
+      $("resultsTitle").textContent="Ponuky na doplnenie údajov";
+      $("resultNotice").textContent="V týchto ponukách chýba údaj „"+data.missingLabel+"“. Over si ho u predajcu.";
+    }
+    const preview=data.optionalPreview;
+    if(empty&&preview?.cars?.length&&preview.missingLabel){
+      $("resultsTitle").textContent="Chýba údaj v ponuke";
+      $("resultNotice").textContent="Predajca neuviedol údaj „"+preview.missingLabel+"“. Ostatné filtre zostávajú v platnosti.";
+      const explore=node("button","example-chip","Ukázať tieto ponuky bez ďalšieho pokusu");
+      explore.type="button";
+      explore.onclick=async()=>{
+        if(busy||explore.disabled)return;
+        explore.disabled=true;explore.textContent="Načítavam fotografie…";
+        try{
+          const checked=await preparePhotos(preview,new AbortController().signal);
+          if(pages[index]!==data||index!==pageNumber||busy)return;
+          pages[index]=checked;display(index);
+        }catch{
+          explore.disabled=false;explore.textContent="Skúsiť znova";
+        }
+      };
+      suggestions.append(explore);
+    }
     if(suggestions&&data.moreSimilar&&$("similar")&&!$("similar").checked){
       const enable=node("button","example-chip","Zobraziť aj drahšie alebo slabšie autá");
       enable.type="button";
