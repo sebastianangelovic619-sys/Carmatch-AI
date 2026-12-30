@@ -8,7 +8,7 @@
 
   <title>CARMATCH AI — Nájdi svoje ideálne auto</title>
 
-  <link rel="stylesheet" href="style.css?v=84">
+  <link rel="stylesheet" href="style.css?v=89">
 
   <script>
     window.CARMATCH_CONFIG = {
@@ -22,7 +22,7 @@
   <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
   <!-- Hlavná aplikácia -->
-  <script defer src="app.js?v=88"></script>
+  <script defer src="app.js?v=89"></script>
 </head>
 
 <body>
@@ -48,6 +48,12 @@
     <section class="search">
 
       <form id="searchForm" novalidate>
+
+        <fieldset class="modes">
+          <legend>Stav vozidla</legend>
+          <label><input id="modeNew" type="radio" name="vehicleMode" value="new" checked><span>Nové autá</span></label>
+          <label><input id="modeUsed" type="radio" name="vehicleMode" value="used"><span>Jazdené autá</span></label>
+        </fieldset>
 
         <div id="general">
 
@@ -160,7 +166,9 @@
               maxlength="80"
               placeholder="Ľubovoľná"
             >
-          </label>          <label class="field">
+          </label>
+
+          <label class="field">
             <span>Model</span>
 
             <input
@@ -249,9 +257,7 @@
                 maxlength="15"
                 placeholder="200"
               >
-            </label>
-
-            <label class="field">
+            </label>            <label class="field">
               <span>Min. počet miest</span>
 
               <input
@@ -325,15 +331,6 @@
             </label>
 
             <label class="field">
-              <span>Stav vozidla</span>
-
-              <select id="condition">
-                <option value="">Ľubovoľný</option>
-                <option value="new">Nové</option>
-                <option value="demo">Predvádzacie</option>
-                <option value="used">Jazdené</option>
-              </select>
-            </label>            <label class="field">
               <span>Rok výroby od</span>
 
               <input
@@ -527,7 +524,7 @@
   </main>
 
   <footer>
-    Pred kúpou si over cenu a výbavu u predajcu. · v88
+    Pred kúpou si over cenu a výbavu u predajcu. · v89
   </footer>
 
 </div>
