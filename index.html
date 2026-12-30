@@ -8,7 +8,7 @@
 
   <title>CARMATCH AI — Nájdi svoje ideálne auto</title>
 
-  <link rel="stylesheet" href="style.css?v=89">
+  <link rel="stylesheet" href="style.css?v=90">
 
   <script>
     window.CARMATCH_CONFIG = {
@@ -18,11 +18,8 @@
     };
   </script>
 
-  <!-- Supabase sa načítava priamo z internetu -->
   <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-
-  <!-- Hlavná aplikácia -->
-  <script defer src="app.js?v=89"></script>
+  <script defer src="app.js?v=90"></script>
 </head>
 
 <body>
@@ -40,7 +37,7 @@
     <section class="intro">
       <h1>Aké auto <em>hľadáš?</em></h1>
       <p>
-        Stačí opísať, aké auto hľadáš.
+        Vyber si nové alebo jazdené auto.
         Porovnaj až tri ponuky zo Slovenska a EÚ.
       </p>
     </section>
@@ -51,8 +48,18 @@
 
         <fieldset class="modes">
           <legend>Stav vozidla</legend>
-          <label><input id="modeNew" type="radio" name="vehicleMode" value="new" checked><span>Nové autá</span></label>
-          <label><input id="modeUsed" type="radio" name="vehicleMode" value="used"><span>Jazdené autá</span></label>
+
+          <label>
+            <input id="modeNew" type="radio"
+              name="vehicleMode" value="new" checked>
+            <span>Nové autá</span>
+          </label>
+
+          <label>
+            <input id="modeUsed" type="radio"
+              name="vehicleMode" value="used">
+            <span>Jazdené autá</span>
+          </label>
         </fieldset>
 
         <div id="general">
@@ -107,8 +114,6 @@
           </div>
         </div>
 
-        <!-- Rozšírené filtre -->
-
         <details
           class="advanced-filters filters-details"
           id="advanced"
@@ -123,67 +128,65 @@
             <span class="summary-arrow">+</span>
           </summary>
 
-        <!-- Základné filtre -->
+          <div class="filter-grid base-filters">
 
-        <div class="filter-grid base-filters">
+            <label class="field">
+              <span>Karoséria</span>
 
-          <label class="field">
-            <span>Karoséria</span>
+              <select id="body">
+                <option value="">Ľubovoľná</option>
+                <option>SUV</option>
+                <option>Kombi</option>
+                <option>Sedan</option>
+                <option>Hatchback</option>
+                <option>Liftback</option>
+                <option>Kupé</option>
+                <option>MPV</option>
+                <option>Pickup</option>
+                <option>Kabriolet</option>
+              </select>
+            </label>
 
-            <select id="body">
-              <option value="">Ľubovoľná</option>
-              <option>SUV</option>
-              <option>Kombi</option>
-              <option>Sedan</option>
-              <option>Hatchback</option>
-              <option>Liftback</option>
-              <option>Kupé</option>
-              <option>MPV</option>
-              <option>Pickup</option>
-              <option>Kabriolet</option>
-            </select>
-          </label>
+            <label class="field">
+              <span>Cena do (€)</span>
 
-          <label class="field">
-            <span>Cena do (€)</span>
+              <input
+                id="budget"
+                type="text"
+                inputmode="numeric"
+                maxlength="15"
+                placeholder="40 000"
+              >
+            </label>
 
-            <input
-              id="budget"
-              type="text"
-              inputmode="numeric"
-              maxlength="15"
-              placeholder="40 000"
-            >
-          </label>
+            <label class="field">
+              <span>Značka</span>
 
-          <label class="field">
-            <span>Značka</span>
+              <input
+                id="brand"
+                autocomplete="off"
+                list="brandList"
+                maxlength="80"
+                placeholder="Ľubovoľná"
+              >
+            </label>
 
-            <input
-              id="brand"
-              autocomplete="off"
-              list="brandList"
-              maxlength="80"
-              placeholder="Ľubovoľná"
-            >
-          </label>
+            <label class="field">
+              <span>Model</span>
 
-          <label class="field">
-            <span>Model</span>
+              <input
+                id="model"
+                autocomplete="off"
+                list="modelList"
+                maxlength="90"
+                placeholder="Zadaj aj iný model"
+              >
+            </label>
 
-            <input
-              id="model"
-              autocomplete="off"
-              list="modelList"
-              maxlength="90"
-              placeholder="Zadaj aj iný model"
-            >
-          </label>
+          </div>
 
-        </div>
-
-        <datalist id="brandList"></datalist>
-        <datalist id="modelList"></datalist>
+          <datalist id="brandList"></datalist>
+          <datalist id="modelList"></datalist>
 
           <div class="filter-grid">
 
@@ -342,11 +345,11 @@
               >
             </label>
 
-            <label class="field">
+            <label class="field" id="mileageField" hidden>
               <span>Najazdené najviac (km)</span>
 
               <input
-                id="maxMileage"
+                id="maxMileage" disabled
                 type="text"
                 inputmode="numeric"
                 maxlength="10"
@@ -408,8 +411,6 @@
           </div>
         </details>
 
-        <!-- Alternatívne vozidlá -->
-
         <label id="similarRow" class="opt">
 
           <input
@@ -421,8 +422,6 @@
           Povoliť aj cenu do 10 % nad rozpočet alebo výkon do 10 % pod minimom
 
         </label>
-
-        <!-- Vyhľadávacie tlačidlo -->
 
         <button
           id="searchButton"
@@ -463,8 +462,6 @@
       </form>
     </section>
 
-    <!-- Výsledky vyhľadávania -->
-
     <section
       id="resultsSection"
       hidden
@@ -483,7 +480,12 @@
 
       </div>
 
-      <p id="resultNotice"></p>
+      <p id="resultNotice" aria-live="polite"></p>
+
+      <details id="searchInfo" hidden>
+        <summary>Podrobnosti vyhľadávania</summary>
+        <small id="searchMeta"></small>
+      </details>
 
       <div
         id="suggestions"
@@ -524,7 +526,7 @@
   </main>
 
   <footer>
-    Pred kúpou si over cenu a výbavu u predajcu. · v89
+    Pred kúpou si over cenu a výbavu u predajcu. · v90
   </footer>
 
 </div>
