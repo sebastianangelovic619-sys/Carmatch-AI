@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v84
+// CARMATCH AI v85
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -442,6 +442,10 @@
     if(data.omitted&&!empty){
       $("resultsTitle").textContent="Možné alternatívy";
       $("resultNotice").textContent="Predajca neuviedol údaj „"+data.missingLabel+"“.";
+    }
+    if(data.searchId){
+      const mode=data.similarApplied?"Alternatívy povolené pre cenu a výkon":"Bez cenových a výkonových výnimiek";
+      $("resultNotice").textContent+=" · "+mode+" · ID "+data.searchId;
     }
     if(suggestions&&data.moreSimilar&&$("similar")&&!$("similar").checked){
       const enable=node("button","example-chip","Zobraziť aj drahšie alebo slabšie autá");
