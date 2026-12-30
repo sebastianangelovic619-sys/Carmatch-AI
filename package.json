@@ -1,12 +1,12 @@
 {
-  "name": "carmatch-ai",
-  "version": "1.0.0",
-  "private": true,
+  "name": "carmatch-ai-online",
   "type": "module",
+  "private": true,
+  "version": "2.8.4",
   "scripts": {
-    "check": "node --check app.js && node --check api/search.js"
-  },
-  "dependencies": {
-    "unpdf": "1.4.0"
+    "check": "node --check api/search.js && node --check app.js",
+    "test": "node --test tests/*.mjs",
+    "load": "node scripts/load.mjs",
+    "build": "npm run check"
   }
 }
