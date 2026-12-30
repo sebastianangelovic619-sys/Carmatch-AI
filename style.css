@@ -94,3 +94,5 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:1
 .body small{display:block;overflow-wrap:anywhere}
 #suggestions button{white-space:normal;min-height:44px;margin:4px}
 .intro p{max-width:560px}
+
+.base-filters{margin:0 0 16px}.photo img{background:#080f18}#advanced summary{min-height:48px}
