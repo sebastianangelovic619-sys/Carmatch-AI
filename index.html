@@ -8,7 +8,7 @@
 
   <title>CARMATCH AI — Nájdi svoje ideálne auto</title>
 
-  <link rel="stylesheet" href="style.css?v=82">
+  <link rel="stylesheet" href="style.css?v=84">
 
   <script>
     window.CARMATCH_CONFIG = {
@@ -22,7 +22,7 @@
   <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
   <!-- Hlavná aplikácia -->
-  <script defer src="app.js?v=82"></script>
+  <script defer src="app.js?v=84"></script>
 </head>
 
 <body>
@@ -40,7 +40,7 @@
     <section class="intro">
       <h1>Aké auto <em>hľadáš?</em></h1>
       <p>
-        Opíš svoje potreby alebo zadaj model.
+        Stačí opísať, aké auto hľadáš.
         Porovnaj až tri ponuky zo Slovenska a EÚ.
       </p>
     </section>
@@ -100,6 +100,22 @@
 
           </div>
         </div>
+
+        <!-- Rozšírené filtre -->
+
+        <details
+          class="advanced-filters filters-details"
+          id="advanced"
+        >
+
+          <summary>
+            <span>
+              Voliteľné filtre
+              <span id="filterCount"></span>
+            </span>
+
+            <span class="summary-arrow">+</span>
+          </summary>
 
         <!-- Základné filtre -->
 
@@ -162,22 +178,6 @@
 
         <datalist id="brandList"></datalist>
         <datalist id="modelList"></datalist>
-
-        <!-- Rozšírené filtre -->
-
-        <details
-          class="advanced-filters filters-details"
-          id="advanced"
-        >
-
-          <summary>
-            <span>
-              Ďalšie filtre
-              <span id="filterCount"></span>
-            </span>
-
-            <span class="summary-arrow">+</span>
-          </summary>
 
           <div class="filter-grid">
 
@@ -532,7 +532,7 @@
   </main>
 
   <footer>
-    Pred kúpou si over cenu a výbavu u predajcu. · v82
+    Pred kúpou si over cenu a výbavu u predajcu. · v84
   </footer>
 
 </div>
