@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v84 · SK + EU. Single Vercel Node.js ES module.
+// CARMATCH AI v85 · SK + EU. Single Vercel Node.js ES module.
 // Only network-derived records are eligible. AI is never a vehicle data source.
 import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
@@ -1389,6 +1389,24 @@ async function stockMatches(input,index,prior,seen,state,similar=false){
    candidates.push({entry,offer,score});
  };
  for(const m of models)for(const offer of m.offers)add(m,offer);
+ // Inspect a few relevant model pages even without a pinned model.
+ // Model and AI hints only prioritize requests. Require evidence in the detail.
+ if(models.length>1&&f.body){
+   const priorities=new Map();
+   for(const m of models){
+     const score=priorityForOffer(m,{},input)+aiScore(m,input);
+     if(score>0)priorities.set(m,score);
+   }
+   for(const {entry,score} of candidates){
+     if(score>=100)priorities.set(entry,Math.max(score,priorities.get(entry)||0));
+   }
+   const targets=[...priorities].sort((a,b)=>b[1]-a[1]).slice(0,4);
+   state.modelPages=targets.length;
+   await Promise.all(targets.map(async ([m])=>{
+     const expanded=await within(1500,stockRead(m.page,s=>modelOffers(s,m),900000),[]);
+     for(const offer of expanded||[])add(m,offer);
+   }));
+ }
  // For a specific model, also look up other versions beyond the low-price
  // samples in the summary, on the public product page itself.
  if(models.length===1&&(pinned||models[0].offers.length===0)){
@@ -1397,7 +1415,11 @@ async function stockMatches(input,index,prior,seen,state,similar=false){
    const expanded=await stockRead(m.page,s=>modelOffers(s,m),900000);
    for(const offer of expanded||[])add(m,offer);
  }
- for(const c of candidates)if(hints.has(c.offer.url))c.score+=42;
+ for(const c of candidates){
+   const hint=hints.get(c.offer.url);
+   if(hint)c.score+=42;
+   if(f.body==="Kabriolet"&&openBody.test(normalized([c.entry.model,c.entry.original,c.offer.title,hint?.title].join(" "))))c.score+=200;
+ }
  candidates.sort((a,b)=>b.score-a.score||(a.offer.hintPrice||Infinity)-(b.offer.hintPrice||Infinity));
  // Prefer different vehicles over several dealers listing the same trim.
  const queue=[],chosen=new Set(),editions=new Set();
@@ -1406,7 +1428,7 @@ async function stockMatches(input,index,prior,seen,state,similar=false){
    const names=new Set();
    for(const x of candidates){
      const key=familyOf(x.entry),trim=key+"|"+normalized(x.offer.title);
-     if(chosen.has(x)||kind==="make"&&(names.has(x.entry.brand)||x.score<candidates[0].score-8)||kind==="model"&&covered.has(key)||kind!=="other"&&editions.has(trim))continue;
+     if(chosen.has(x)||kind==="model"&&f.body&&x.score<candidates[0].score-145||kind==="make"&&(names.has(x.entry.brand)||x.score<candidates[0].score-8)||kind==="model"&&covered.has(key)||kind!=="other"&&editions.has(trim))continue;
      names.add(x.entry.brand);covered.add(key);
      queue.push(x);chosen.add(x);names.add(key);editions.add(trim);
      if(queue.length>=24)break;
@@ -1531,15 +1553,15 @@ function filterHints(input,pool,result,similar){
 }
 
 
-// v84. Only public, validated data and short search plans enter this cache.
+// v85. Only public, validated data and short search plans enter this cache.
 // Sessions, quotas and personalized response envelopes are always separate.
 const E=process.env;
 const digest=value=>createHash("sha256").update(String(value)).digest("hex");
-const namespace="cm84:"+digest([E.VERCEL_ENV||"local",SUPABASE_URL,E.CARMATCH_CACHE_VERSION||1].join("|")).slice(0,14)+":";
+const namespace="cm85:"+digest([E.VERCEL_ENV||"local",SUPABASE_URL,E.CARMATCH_CACHE_VERSION||1].join("|")).slice(0,14)+":";
 const redisUrl=safeHttpsUrl(E.UPSTASH_REDIS_REST_URL||E.KV_REST_API_URL);
 const redisToken=E.UPSTASH_REDIS_REST_TOKEN||E.KV_REST_API_TOKEN;
 const shared=!!(redisUrl&&redisToken);
-const ua="CarMatchAI/84 (https://carmatchai.vercel.app)";
+const ua="CarMatchAI/85 (https://carmatchai.vercel.app)";
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const dateNow=()=>new Date(Date.now()).toISOString().slice(0,10);
 let redisPause=0;
@@ -1722,7 +1744,7 @@ function feedUrls(){
  return [...new Set([E.CARMATCH_FEED_URL,...(Array.isArray(more)?more:[])].map(safeHttpsUrl).filter(Boolean))].slice(0,4);
 }
 
-// v84. The market, condition and every hard requirement are tested on a single offer.
+// v85. The market, condition and every hard requirement are tested on a single offer.
 const markets=new Set("SK AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SI ES SE".split(" "));
 const stateLabels={new:"Nové",demo:"Predvádzacie",used:"Jazdené"};
 const yearNow=()=>new Date(Date.now()).getUTCFullYear();
@@ -1945,12 +1967,25 @@ async function provider(id,url,headers,body,ms){
    const r=await fetch(url,{method:"POST",headers:{...headers,"Content-Type":"application/json"},
      body:JSON.stringify(body),redirect:"error",signal:AbortSignal.timeout(ms)});
    if(!r.ok){
-     const exhausted=[401,402,403,432].includes(r.status)||id==="serper"&&r.status===400;
+     let reason="http_error";
+     if(id==="serper"&&r.status===400){
+       // Never log raw provider responses or user input.
+       try{
+         let msg="";
+         for await(const part of r.body){
+           msg+=Buffer.from(part).toString("utf8").slice(0,2048);
+           if(msg.length>=2048)break;
+         }
+         reason=/not enough credits|insufficient credits|out of credits|quota exceeded/i.test(msg)?"credits":"bad_request";
+       }catch{reason="bad_request"}
+     }
+     if(id==="tavily"&&r.status===432)reason="plan_limit";
+     const exhausted=[401,402,403,432].includes(r.status)||reason==="credits";
      await r.body?.cancel().catch(()=>{});
      if(exhausted||r.status===429||r.status>=500){
        await pause(id,exhausted?900:r.status===429?60:20);
      }
-     console.warn("CARMATCH provider",{id,status:r.status});
+     console.warn("CARMATCH provider",{id,status:r.status,reason});
      return null;
    }
    return JSON.parse(await bodyText(r,550000));
@@ -2446,7 +2481,18 @@ async function searchLive(input,similar){
    const preview=missingSpecOption(input,pool,similar);
    if(preview)result.optionalPreview=preview;
  }
- const stats={filters:Object.keys(f).sort(),similar,missing:result.optionalPreview?.omitted||null,
+ const breakdown={};
+ for(const c of received){
+   const key=!photosOf(c).length?"noPhoto":f.body&&!c.body?"unknownBody":
+     f.body&&!matchesFilters(c,{body:f.body})?"wrongBody":
+     f.condition&&c.condition!==f.condition?"condition":
+     f.power&&!parsePowerKw(c.power)?"unknownPower":
+     !similar&&f.budget&&parseNumeric(c.price)>f.budget?"price":
+     !similar&&f.power&&parsePowerKw(c.power)<f.power?"power":
+     !makeEvaluator(input,similar)(c)?"otherFilters":"eligible";
+   breakdown[key]=(breakdown[key]||0)+1;
+ }
+ const stats={breakdown,modelPages:state.modelPages||0,filters:Object.keys(f).sort(),similar,missing:result.optionalPreview?.omitted||null,
    reason:result.cars.length?"shown":noImages?"no_vehicle_photo":!received.length?"sources_empty":
      meaning.unsupported?"unsupported":result.optionalPreview?"missing_spec":"filters",
    withPhotos:pool.length,aiPlan:!!plan,aiRanked:!!result.aiRanked,models:idx?.models.length||0,candidates:state.candidates,attempts:state.attempts,
@@ -2555,7 +2601,7 @@ function rankOffers(input,similar,pool,shortlist=null,byRow=null){
 // A result cache must never reuse another visitor's daily counter or token.
 export default async function handler(req,res){
  let limit=DAILY_LIMIT;
- const meta={plan:"Free",backendVersion:"v84-online",unlimited,dailyLimit};
+ const meta={plan:"Free",backendVersion:"v85-online",unlimited,dailyLimit};
  res.setHeader("Cache-Control","private, no-store");
  if(req.method==="GET"){
    const p=new URL(req.url||"/","https://localhost").searchParams;
@@ -2597,16 +2643,20 @@ export default async function handler(req,res){
    if(!unlimited&&!await allowCounter("user:"+digest(user.id),10,60))
      throw new HttpError("Počkaj chvíľu a skús to znova.",429,"SLOW_DOWN");
    if(!unlimited)({consumed,remaining}=await consumeSearch(token,limit));
-   const {stats,...result}=await searchLive(input,body.similar===true);
+   const similar=body.similar===true;
+   const requestId=randomUUID().slice(0,8);
+   const {stats,...result}=await searchLive(input,similar);
+   result.searchId=requestId;
+   result.similarApplied=similar;
    const partial=result.exactCount<3||result.cars.some(c=>c.stale||!c.imageCandidates?.length||!parsePowerKw(c.power));
    const refundAttempted=partial&&consumed;
    const refunded=refundAttempted?await refund():false;
-   console.info("CARMATCH v84",{ms:Date.now()-start,...stats,hits:result.cars.length,exact:result.exactCount,refunded});
+   console.info("CARMATCH v85",{requestId,ms:Date.now()-start,...stats,hits:result.cars.length,exact:result.exactCount,refunded});
    return json(res,200,{...result,...meta,remaining,refunded,...(refundAttempted&&!refunded?{refundError:"REFUND_UNCONFIRMED"}:{})});
  }catch(e){
    const refunded=await refund(),status=e instanceof HttpError?e.statusCode:500;
    const code=e instanceof HttpError?e.code:"INTERNAL";
-   console.error("CARMATCH v84",{status,code});
+   console.error("CARMATCH v85",{status,code});
    const message=status===400||status===429?e.message:status===401?"Prihlás sa znova.":"Vyhľadávanie je dočasne nedostupné.";
    return json(res,status,{...meta,code,message,refunded,remaining});
  }
