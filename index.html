@@ -18,7 +18,10 @@
     };
   </script>
 
+  <!-- Supabase sa načítava priamo z internetu -->
   <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+  <!-- Hlavná aplikácia -->
   <script defer src="app.js?v=90"></script>
 </head>
 
@@ -48,18 +51,8 @@
 
         <fieldset class="modes">
           <legend>Stav vozidla</legend>
-
-          <label>
-            <input id="modeNew" type="radio"
-              name="vehicleMode" value="new" checked>
-            <span>Nové autá</span>
-          </label>
-
-          <label>
-            <input id="modeUsed" type="radio"
-              name="vehicleMode" value="used">
-            <span>Jazdené autá</span>
-          </label>
+          <label><input id="modeNew" type="radio" name="vehicleMode" value="new" checked><span>Nové autá</span></label>
+          <label><input id="modeUsed" type="radio" name="vehicleMode" value="used"><span>Jazdené autá</span></label>
         </fieldset>
 
         <div id="general">
@@ -114,6 +107,8 @@
           </div>
         </div>
 
+        <!-- Rozšírené filtre -->
+
         <details
           class="advanced-filters filters-details"
           id="advanced"
@@ -128,65 +123,67 @@
             <span class="summary-arrow">+</span>
           </summary>
 
-          <div class="filter-grid base-filters">
+        <!-- Základné filtre -->
 
-            <label class="field">
-              <span>Karoséria</span>
+        <div class="filter-grid base-filters">
 
-              <select id="body">
-                <option value="">Ľubovoľná</option>
-                <option>SUV</option>
-                <option>Kombi</option>
-                <option>Sedan</option>
-                <option>Hatchback</option>
-                <option>Liftback</option>
-                <option>Kupé</option>
-                <option>MPV</option>
-                <option>Pickup</option>
-                <option>Kabriolet</option>
-              </select>
-            </label>
+          <label class="field">
+            <span>Karoséria</span>
 
-            <label class="field">
-              <span>Cena do (€)</span>
+            <select id="body">
+              <option value="">Ľubovoľná</option>
+              <option>SUV</option>
+              <option>Kombi</option>
+              <option>Sedan</option>
+              <option>Hatchback</option>
+              <option>Liftback</option>
+              <option>Kupé</option>
+              <option>MPV</option>
+              <option>Pickup</option>
+              <option>Kabriolet</option>
+            </select>
+          </label>
 
-              <input
-                id="budget"
-                type="text"
-                inputmode="numeric"
-                maxlength="15"
-                placeholder="40 000"
-              >
-            </label>
+          <label class="field">
+            <span>Cena do (€)</span>
 
-            <label class="field">
-              <span>Značka</span>
+            <input
+              id="budget"
+              type="text"
+              inputmode="numeric"
+              maxlength="15"
+              placeholder="40 000"
+            >
+          </label>
 
-              <input
-                id="brand"
-                autocomplete="off"
-                list="brandList"
-                maxlength="80"
-                placeholder="Ľubovoľná"
-              >
-            </label>
+          <label class="field">
+            <span>Značka</span>
 
-            <label class="field">
-              <span>Model</span>
+            <input
+              id="brand"
+              autocomplete="off"
+              list="brandList"
+              maxlength="80"
+              placeholder="Ľubovoľná"
+            >
+          </label>
 
-              <input
-                id="model"
-                autocomplete="off"
-                list="modelList"
-                maxlength="90"
-                placeholder="Zadaj aj iný model"
-              >
-            </label>
+          <label class="field">
+            <span>Model</span>
 
-          </div>
+            <input
+              id="model"
+              autocomplete="off"
+              list="modelList"
+              maxlength="90"
+              placeholder="Zadaj aj iný model"
+            >
+          </label>
 
-          <datalist id="brandList"></datalist>
-          <datalist id="modelList"></datalist>
+        </div>
+
+        <datalist id="brandList"></datalist>
+        <datalist id="modelList"></datalist>
 
           <div class="filter-grid">
 
@@ -260,7 +257,9 @@
                 maxlength="15"
                 placeholder="200"
               >
-            </label>            <label class="field">
+            </label>
+
+            <label class="field">
               <span>Min. počet miest</span>
 
               <input
@@ -411,6 +410,8 @@
           </div>
         </details>
 
+        <!-- Alternatívne vozidlá -->
+
         <label id="similarRow" class="opt">
 
           <input
@@ -422,6 +423,8 @@
           Povoliť aj cenu do 10 % nad rozpočet alebo výkon do 10 % pod minimom
 
         </label>
+
+        <!-- Vyhľadávacie tlačidlo -->
 
         <button
           id="searchButton"
@@ -462,6 +465,8 @@
       </form>
     </section>
 
+    <!-- Výsledky vyhľadávania -->
+
     <section
       id="resultsSection"
       hidden
@@ -481,11 +486,7 @@
       </div>
 
       <p id="resultNotice" aria-live="polite"></p>
-
-      <details id="searchInfo" hidden>
-        <summary>Podrobnosti vyhľadávania</summary>
-        <small id="searchMeta"></small>
-      </details>
+      <details id="searchInfo" hidden><summary>Podrobnosti vyhľadávania</summary><small id="searchMeta"></small></details>
 
       <div
         id="suggestions"
