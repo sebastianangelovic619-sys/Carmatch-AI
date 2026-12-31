@@ -643,7 +643,7 @@ async function replay(t,source,options={}){
  Object.assign(process.env,{CARMATCH_AI:"1",CARMATCH_WEB_LOOKUP:"1",CARMATCH_STOCK:"1",CARMATCH_ADS:"1",CARMATCH_FEED_URL:"",CARMATCH_FEED_URLS:"[]"});
  const {post,events}=await run(t,{paid:true});
  const fake=global.fetch,urls=[],logs=[],warn=[];
- t.mock.method(console,"info",(tag,data)=>{if(tag==="CARMATCH v90")logs.push(data)});
+ t.mock.method(console,"info",(tag,data)=>{if(/^CARMATCH v\d+$/.test(tag)&&data?.requestId)logs.push(data)});
  t.mock.method(console,"warn",(tag,data)=>warn.push(data));
  global.fetch=async (u,o)=>{
    urls.push(u);
@@ -674,7 +674,7 @@ test("afa0630c bez náhrady – 17 bez fotky, 4 bez karosérie, 1 iná, vráten�
  const {post,events,logs,warn}=await replay(t,null,{outage:true});
  const a=await post({query:cabrioQuery,similar:true,reserve:true});
  assert.equal(a.cars.length,0);assert.equal(a.refunded,true);assert.equal(a.remaining,5);assert.equal(a.emptyReason,"body");
- assert.equal(a.partialSources,true);assert.equal(logs.length,1);
+ assert.equal(a.partialSources,true);assert.equal(logs.length,1,"Chýba diagnostika vyhľadávania v console.info");
  const stat=logs[0];
  assert.equal(stat.attempts,24);assert.equal(stat.validated,22);
  assert.equal(stat.withPhotos,5);assert.equal(stat.reason,"unverified_body");
@@ -694,6 +694,7 @@ test("afa0630c – jedna overená ponuka aj pri 400 a 432, bez cudzích fotiek a
  assert.equal(result.cars[0].condition,"new");assert.equal(result.cars[0].body,"Kabriolet");
  assert.equal(events.paid,2);assert.equal(events.refund,1);
  assert.equal(urls.filter(u=>u===detail).length,1);assert.ok(!urls.some(u=>u.includes("other.invalid")));
+ assert.equal(logs.length,1,"Chýba diagnostika vyhľadávania v console.info");
  assert.equal(logs[0].portal.withPhoto,1);assert.ok(logs[0].aiPlan);
  assert.ok(urls.includes(adBase+"/vysledky-nove-auta/ford/mustang/"));
  assert.ok(!urls.includes(adBase+"/vysledky-filter/cabrio/"));
@@ -1037,9 +1038,120 @@ test("AutoPalace bez uvedenej karosérie zachová ponuku a palivo",()=>{
 test("Zostavenie obsahuje rovnakú verziu webu aj API a skrytý nájazd",()=>{
  const file=f=>readFileSync(new URL("../"+f,import.meta.url),"utf8");
  const html=file("index.html");
- assert.ok(code.includes('backendVersion:"v90-online"'));
- assert.ok(html.includes('app.js?v=90')&&html.includes('style.css?v=90'));
- assert.ok(file("app.js").includes("CARMATCH AI v90"));
- assert.ok(file("style.css").includes("CARMATCH v90"));
+ assert.ok(code.includes('backendVersion:"v91-online"'));
+ assert.ok(html.includes('app.js?v=91')&&html.includes('style.css?v=91'));
+ assert.ok(file("app.js").includes("CARMATCH AI v91"));
+ assert.ok(file("style.css").includes("CARMATCH v91"));
  assert.ok(html.includes('id="mileageField" hidden')&&html.includes('id="maxMileage" disabled'));
+});
+
+// v91. The web client requests complete comparisons in a single transaction.
+const triple=(condition,extra={})=>({naturalLanguage:seven,comparisonSize:3,reserve:true,
+  filters:{condition},similar:false,...extra});
+function offer91(number,condition,values={}){
+ const priceSource="https://dealer.example/sk/car"+number;
+ return sample({brand:"Audi",model:"Q7",trim:"Trim "+number,listingId:"CAR"+number,priceSource,
+   photoSource:priceSource,image:"https://dealer.example/front"+number+".jpg",
+   vatIncluded:true,stock:true,condition,seats:7,powerKw:180,priceEUR:49000,...values});
+}
+async function feed91(t,rows){
+ const feed="https://dealer.example/vehicles";
+ const old=process.env.CARMATCH_FEED_URL;
+ process.env.CARMATCH_FEED_URL=feed;
+ t.after(()=>{process.env.CARMATCH_FEED_URL=old});
+ const api=await run(t);
+ const fallback=global.fetch;
+ global.fetch=async (url,opt)=>url===feed?Response.json({cars:rows,asOf:"2026-12-27"}):fallback(url,opt);
+ return api;
+}
+for(const mode of ["new","used"]){
+ test("Trojica pre sedem osôb, 70 000 €, nemecká značka, nad 150 kW – "+mode,async t=>{
+   const rows=[offer91(1,mode),offer91(2,mode,{brand:"BMW",model:"X7"}),offer91(3,mode,{brand:"Volkswagen",model:"Tayron",priceEUR:70000}),
+     offer91(4,mode,{powerKw:150}),offer91(5,mode,{seats:undefined}),offer91(6,mode,{priceEUR:70001}),
+     offer91(7,mode,{brand:"Kia",model:"Sorento"}),offer91(8,mode,{seats:5}),offer91(9,mode==="new"?"used":"new")];
+   const {post,events}=await feed91(t,rows);
+   const r=await post(triple(mode));
+   assert.equal(r.status,200);
+   assert.deepEqual(r.cars.map(c=>c.listingId).sort(),["CAR1","CAR2","CAR3"]);
+   assert.equal(r.reserve.length,0);assert.equal(r.exactCount,3);
+   assert.ok(r.cars.every(c=>c.seats===7&&c.condition===mode&&c.body==="SUV"&&c.image));
+   assert.equal(events.usage,1);assert.equal(events.refund,0);
+ });
+ test("Dve zhody, chýbajúce miesta a duplicity nezaplnia porovnanie – "+mode,async t=>{
+   const {post,events}=await feed91(t,[offer91(1,mode),offer91(2,mode),offer91(3,mode,{seats:null}),
+     offer91(4,mode,{image:offer91(1,mode).image}),offer91(5,mode,{listingId:"CAR2"})]);
+   const r=await post(triple(mode,{similar:true}));
+   assert.equal(r.availableCount,2);assert.equal(r.missingSeats,true);
+   assert.equal(r.emptyReason,"insufficient");assert.equal(r.optionalPreview,undefined);
+   assert.deepEqual(r.cars,[]);assert.deepEqual(r.reserve,[]);assert.equal(r.refunded,true);
+   assert.equal(events.usage,1);assert.equal(events.refund,1);
+ });
+}
+test("Doplnenie verzií a ďalšia trojica zo samostatných ponúk",async t=>{
+ const {post}=await feed91(t,Array.from({length:10},(_,i)=>offer91(i,"used")));
+ const r=await post(triple("used"));
+ assert.equal(r.cars.length,3);assert.equal(r.reserve.length,6);assert.ok(r.hasMore);
+ const skip=r.cars.map(c=>c.family);
+ const next=await post(triple("used",{skip}));
+ assert.equal(next.cars.length,3);assert.ok(next.cars.every(c=>!skip.includes(c.family)));
+});
+test("Skladové auto má počet miest určený pre konkrétnu verziu",()=>{
+ const m=lib.parseStockIndex(summary()).models[0];
+ function parse(changes){
+   return lib.stockDetail(details(0,d=>Object.assign(d,{numberOfSeats:undefined},changes)),m,m.offers[0]).seats;
+ }
+ assert.equal(parse({additionalProperty:{name:"Počet miest na sedenie",value:"7"}}),7);
+ assert.equal(parse({vehicleConfiguration:"Turbo 7-miestne"}),7);
+ assert.equal(parse({vehicleSeatingCapacity:{value:7}}),7);
+ for(const text of ["5/7 miest","5 až 7 miest","7 miest za príplatok","možnosť 7 miest","príprava na 7 miest","7 miestne alebo 5 miestne"]){
+   assert.equal(parse({vehicleConfiguration:text}),undefined,text);
+ }
+ assert.equal(parse({vehicleConfiguration:"7-miestne",numberOfSeats:5}),undefined);
+});
+function usedDoc91(id,seats){
+ const title="Audi Q7 TFSI verzia "+id;
+ return '<title>'+title+' za 32 000 € | Autobazar.EU</title><p>Trenčiansky kraj (SK) Audi SUV/Terénne vozidlá Q7 2021</p>'+
+  '<h1>'+title+'</h1>id: '+id+' SUV / Combi 32 000 € <h2>Základné údaje</h2>'+
+  'Benzín Palivo SUV / Combi Karoséria 2/2021 Rok výroby 8-st. automatická Prevodovka 185kW (252 PS) Výkon 81 000 km Kilometre 4x4 Pohon 5 ('+seats+' miest)Dvere '+
+  'Stav vozidla: Používané <h2>Predajca Test</h2>Profesionálny predajca <img alt="'+title+'" src="https://img.autobazar.eu/'+id+'/front.webp">';
+}
+test("SUV s jedným ID a počtom miest pri dverách",()=>{
+ const u=adBase+"/detail/audi-q7/abc56789/";
+ const doc=usedDoc91("abc56789",7);
+ const c=lib.adRecord(doc,u);
+ assert.deepEqual([c.body,c.seats,c.condition,c.listingId],["SUV",7,"used","abc56789"]);
+ assert.ok(c.image);
+ assert.equal(lib.adRecord(doc.replace("abc56789","abc12345"),u),undefined);
+ assert.equal(lib.adRecord(doc.replace("SUV/Terénne vozidlá","Osobné vozidlá"),u).body,undefined);
+});
+test("Druhá skupina inzerátov doplní porovnanie bez ďalšieho odpočtu",async t=>{
+ const old=process.env.CARMATCH_ADS;process.env.CARMATCH_ADS="1";
+ t.after(()=>{process.env.CARMATCH_ADS=old});
+ const {post,events}=await run(t);
+ const fallback=global.fetch;
+ let checks=0;
+ global.fetch=async(url,opt)=>{
+   if(!url.startsWith(adBase))return fallback(url,opt);
+   if(url.includes("/vysledky/suv-terenne-vozidla/audi/q7/"))return new Response(
+     Array.from({length:9},(_,i)=>'<a href="/detail/audi-q7/testid0'+i+'/">Auto</a>').join(""));
+   if(!url.includes("/detail/"))return new Response("empty");
+   const id=url.split("/").at(-2);
+   checks++;
+   return new Response(usedDoc91(id,Number(id.at(-1))>=6?7:5));
+ };
+ const r=await post(triple("used"));
+ assert.equal(checks,9);assert.equal(r.exactCount,3);assert.equal(events.usage,1);assert.equal(events.refund,0);
+});
+
+test("index.html obsahuje celý vyhľadávací formulár a načítava aplikáciu",()=>{
+ const html=readFileSync(new URL("../index.html",import.meta.url),"utf8");
+ assert.doesNotMatch(html,/Kód na kopírovanie|export default async function handler/i,
+   "Do index.html patrí stránka CARMATCH AI s formulárom. Skontroluj súbor z balíka.");
+ assert.match(html,/<form\b[^>]*\bid="searchForm"[^>]*>[\s\S]*?<\/form>/i);
+ for(const id of ["modeNew","modeUsed","aiRequest","searchButton","resultsSection","results"]){
+   assert.equal(html.split('id="'+id+'"').length,2,"Chýba alebo sa opakuje prvok "+id);
+ }
+ assert.match(html,/<script\b[^>]*src="app\.js\?v=91"[^>]*><\/script>/i);
+ assert.match(html,/<\/body>\s*<\/html>\s*$/i,"Neúplný koniec index.html");
+ assert.match(readFileSync(new URL("../app.js",import.meta.url),"utf8"),/comparisonSize\s*:\s*3\b/);
 });
