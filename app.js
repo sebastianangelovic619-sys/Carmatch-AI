@@ -1,5 +1,5 @@
 "use strict";
-// CARMATCH AI v86
+// CARMATCH AI v90
 (() => {
   const config = window.CARMATCH_CONFIG || {};
   const $ = id => document.getElementById(id);
@@ -92,9 +92,19 @@
       options("brandList",makes.map(x=>x.brand));modelList();
     }catch{ /* Written make and model names work without autocomplete. */ }
   }
+  function syncMode(){
+    const used=$("modeUsed").checked;
+    const km=$("maxMileage");
+    $("mileageField").hidden=!used;
+    km.disabled=busy||!used;
+    if(!used)km.setCustomValidity("");
+    query.placeholder=used?"Napríklad jazdené kombi do 18 000 € s nájazdom do 80 000 km.":"Napríklad nové rodinné SUV s automatom do 35 000 €.";
+    countFilters();
+  }
+  window.addEventListener("pageshow",syncMode);
   function countFilters(){
     if (!$("filterCount") || !$("advanced")) return;
-    const selected=[...$("advanced").querySelectorAll("input,select")].filter(el=>el.id!=="sort"&&el.value.trim());
+    const selected=[...$("advanced").querySelectorAll("input,select")].filter(el=>el.id!=="sort"&&!el.closest("[hidden]")&&el.value.trim());
     $("filterCount").textContent=selected.length?"("+selected.length+")":"";
   }
 
@@ -110,6 +120,7 @@
     $("usageCount").textContent=unlimited?"Testovací režim":(plan==="Pro"?"Pro · ":"")+(Number.isInteger(n)?"Dnes zostáva "+n+" z "+limit:"Denný limit "+limit);
   }
   function resetView(){
+    syncMode();
     clearResults();
     status("");modelList();countFilters();
   }
@@ -130,6 +141,7 @@
     const filters = {};
     let invalid=null;
     for(const id of numeric){
+      if(id==="maxMileage"&&!$("modeUsed").checked)continue;
       const el=$(id);
       if (!el) continue;
       const raw=el.value.trim();
@@ -157,17 +169,13 @@
       status("Skontroluj označené pole.", "error");
       return null;
     }
-    for (const id of ["brand","model","drive","fuel","body","style","avoidBrands","transmission","condition"]) {
+    for (const id of ["brand","model","drive","fuel","body","style","avoidBrands","transmission"]) {
       const value = $(id)?.value.trim()||"";
       if (value) filters[id === "avoidBrands" ? "avoid" : id] = value;
     }
     restoreQuery();
     const naturalLanguage=query.value.trim().slice(0,1000);
-    if (!naturalLanguage && !Object.keys(filters).length) {
-      status("Opíš auto alebo použi ľubovoľný filter.", "error");
-      query.focus();
-      return null;
-    }
+    filters.condition=$("modeUsed").checked?"used":"new";
     return {reserve:true,naturalLanguage,filters,scope:"sk",sort:$("sort")?.value||"recommended",similar:$("similar")?.checked===true};
   }
 
@@ -394,6 +402,8 @@
     grid(body,[[c.powerType?"Výkon systému":"Výkon",c.ps?c.power+" / "+c.ps+" k":power(c.power)],["Motor",c.engine?.replace(/(\d) (\d{3}) cm³/g,"$1 $2 cm³")],["Palivo",c.fuel],
       ["Prevodovka",c.transmission],["Pohon",({FWD:"Predný",RWD:"Zadný",AWD:"4×4","4x4":"4×4","4x2":"4×2"})[c.drivetrain]||c.drivetrain],
       ["Počet miest",c.seats],[c.trunkLabel||"Kufor",unit(c.trunkLiters," l")],["Spotreba WLTP",c.consumptionWltp],["Dojazd WLTP",unit(c.rangeKm," km")]]);
+    if(c.matchFacts?.length)body.append(node("p","match-facts","Podľa ponuky · "+c.matchFacts.join(" · ")));
+    for(const text of c.matchWarnings||[])body.append(node("small","match-note",text));
     if(c.comfort)body.append(node("p","",c.comfort));
     const d=node("details");
     d.append(node("summary","","Ďalšie údaje"));
@@ -432,12 +442,12 @@
       data.exactCount<data.cars.length?"Zhody a alternatívy":data.specific?"Verzie modelu":index?"Ďalšie modely":"Tvoje porovnanie";
     $("resultNotice").textContent=empty?
       (["limited","photos"].includes(data.coverage)?(data.coverage==="photos"?"Chýba dostupná fotka konkrétneho vozidla.":"Ponuky sa teraz nepodarilo načítať."):data.moreSimilar?"K dispozícii sú aj alternatívy.":data.suggestions?.length?"Skús jednu z týchto zmien.":"V preverených ponukách sme nenašli auto s vlastnou fotkou a požadovanými údajmi. Filtre sú voliteľné."):
-      (data.cars.some(c=>c.stale)?"Výber zahŕňa posledné známe ceny.":data.aiRanked?"Výber podľa AI":"Online ponuky")+(data.snapshot&&!data.cars.some(c=>c.stale)?" · "+displayDate(data.snapshot):"");
+      (data.cars.some(c=>c.stale)?"Výber zahŕňa posledné známe ceny.":data.aiRanked?"Poradie podľa AI":data.aiPlanned?"Vyhľadávanie s AI":"Výber podľa parametrov")+(data.snapshot&&!data.cars.some(c=>c.stale)?" · "+displayDate(data.snapshot):"");
     if(!empty&&data.inspiration)$("resultNotice").textContent="Výber pre inšpiráciu podľa dostupných ponúk.";
     else if(!empty&&data.partialText)$("resultNotice").textContent="Výber podľa rozpoznaných požiadaviek.";
     if(empty){
       const messages={
-        body:["Karoséria nie je potvrdená","Niektoré ponuky s fotkou spĺňajú ostatné podmienky. Predajca v nich neuviedol jednoznačný typ karosérie."],
+        body:["Zatiaľ bez zhody","Nenašli sme overenú ponuku pre tento výber. Požadovaný typ auta sme zachovali."],
         photos:["Chýba fotka vozidla","Našli sme vhodnú ponuku, ale fotku sme nevedeli priradiť ku konkrétnemu autu."],
         download:["Fotky sa nenačítali","Ponuky máme, no fotografie sa nepodarilo zobraziť. Skús to znova o chvíľu."],
         sources:["Ponuky sa nepodarilo overiť","Z dostupných zdrojov sme teraz nezískali žiadnu overenú ponuku."],
@@ -489,28 +499,29 @@
       suggestions.append(load);
     }
     if(data.omitted&&!empty){
-      $("resultsTitle").textContent="Možné alternatívy";
+      $("resultsTitle").textContent=data.omitted==="seats"?"Nepotvrdený počet miest":"Ponuky s chýbajúcim údajom";
       $("resultNotice").textContent="Predajca neuviedol údaj „"+data.missingLabel+"“.";
     }
     if(data.refunded)$("resultNotice").textContent+=" Pokus sme ti vrátili.";
     else if(data.refundError)$("resultNotice").textContent+=" Vrátenie pokusu sa nepodarilo potvrdiť.";
+    $("searchInfo").hidden=!data.searchId;
+    $("searchInfo").open=false;
     if(data.searchId){
-      const mode=data.similarApplied?"Alternatívy povolené pre cenu a výkon":"Bez cenových a výkonových výnimiek";
-      $("resultNotice").textContent+=" · "+mode+" · ID "+data.searchId;
+      const mode=data.similarApplied?"Odchýlka ceny a výkonu najviac 10 %":"Bez cenových a výkonových výnimiek";
+      $("searchMeta").textContent=mode+" · ID "+data.searchId;
     }
     if(suggestions&&data.moreSimilar&&$("similar")&&!$("similar").checked){
-      const enable=node("button","example-chip","Zobraziť aj drahšie alebo slabšie autá");
+      const enable=node("button","example-chip","Povoliť odchýlku ceny a výkonu do 10 %");
       enable.type="button";
       enable.onclick=()=>{if(!busy){$("similar").checked=true;resetView();findCars()}};
       suggestions.append(enable);
     }
-    if(empty&&suggestions&&data.canSearchUsed&&$("condition")&&data.emptyReason!=="sources"){
+    if(empty&&suggestions&&data.canSearchUsed&&$("modeNew").checked&&data.emptyReason!=="sources"){
       const used=node("button","example-chip","Vyhľadať jazdené · nový pokus");
       used.type="button";
       used.onclick=()=>{
         if(busy)return;
-        $("condition").value="used";
-        if($("advanced"))$("advanced").open=true;
+        $("modeUsed").checked=true;
         resetView();
         findCars();
       };
@@ -523,6 +534,7 @@
       suggestions.append(retry);
     }
     for(const hint of data.suggestions||[]){
+      if(hint.key==="maxMileage"&&!$("modeUsed").checked)continue;
       if(!suggestions||!numeric.includes(hint.key)||!Number.isFinite(hint.value))continue;
       const el=$(hint.key);
       if(!el)continue;
@@ -552,7 +564,7 @@
       slot.append(node("small","","Externá stránka môže zobraziť širší výber."));
     }
     section.hidden=false;
-    section.scrollIntoView({block:"start"});
+    section.scrollIntoView({block:"start",behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"instant":"smooth"});
   }
 
   async function findCars(){
@@ -565,6 +577,7 @@
     const submitted=JSON.stringify(input);
     const skip=more?pages.flatMap(p=>p.cars.map(c=>c.family).filter(Boolean)):[];
     busy=button.disabled=true;
+    form.setAttribute("aria-busy","true");
     const locked=Array.from(form.querySelectorAll("input,textarea,select,button")).filter(el=>!el.disabled);
     for(const el of locked)el.disabled=true;
     if (prev) prev.disabled=true;
@@ -606,6 +619,8 @@
         next.textContent=pages[pageNumber]?.specific?"Ďalšie verzie →":"Ďalšie modely →";
       }
       busy=button.disabled=false;
+      form.removeAttribute("aria-busy");
+      syncMode();
       label.textContent="Porovnať autá";
     }
   }
@@ -626,6 +641,7 @@
   if ($("productionFrom")) $("productionFrom").max=new Date().getUTCFullYear();
   if ($("year")) $("year").max = new Date().getUTCFullYear() + 1;
   form.addEventListener("input",event=>{
+    if(event.target.name==="vehicleMode"){resetView();return}
     if(event.target.id==="brand")modelList();
     if(event.target.setCustomValidity)event.target.setCustomValidity("");
     countFilters();
