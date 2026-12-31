@@ -2,7 +2,7 @@
   "name": "carmatch-ai-online",
   "type": "module",
   "private": true,
-  "version": "2.9.0",
+  "version": "2.9.1",
   "scripts": {
     "check": "node --check api/search.js && node --check app.js && npm test",
     "test": "node --test --test-reporter=dot tests/*.mjs",
