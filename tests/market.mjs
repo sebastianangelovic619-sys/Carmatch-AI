@@ -1038,14 +1038,14 @@ test("AutoPalace bez uvedenej karosérie zachová ponuku a palivo",()=>{
 test("Zostavenie obsahuje rovnakú verziu webu aj API a skrytý nájazd",()=>{
  const file=f=>readFileSync(new URL("../"+f,import.meta.url),"utf8");
  const html=file("index.html");
- assert.ok(code.includes('backendVersion:"v91-online"'));
- assert.ok(html.includes('app.js?v=91')&&html.includes('style.css?v=91'));
- assert.ok(file("app.js").includes("CARMATCH AI v91"));
- assert.ok(file("style.css").includes("CARMATCH v91"));
+ assert.ok(code.includes('backendVersion:"v92-online"'));
+ assert.ok(html.includes('app.js?v=92')&&html.includes('style.css?v=92'));
+ assert.ok(file("app.js").includes("CARMATCH AI v92"));
+ assert.ok(file("style.css").includes("CARMATCH v92"));
  assert.ok(html.includes('id="mileageField" hidden')&&html.includes('id="maxMileage" disabled'));
 });
 
-// v91. The web client requests complete comparisons in a single transaction.
+// v92. The web client requests complete comparisons in a single transaction.
 const triple=(condition,extra={})=>({naturalLanguage:seven,comparisonSize:3,reserve:true,
   filters:{condition},similar:false,...extra});
 function offer91(number,condition,values={}){
@@ -1151,7 +1151,7 @@ test("index.html obsahuje celý vyhľadávací formulár a načítava aplikáciu
  for(const id of ["modeNew","modeUsed","aiRequest","searchButton","resultsSection","results"]){
    assert.equal(html.split('id="'+id+'"').length,2,"Chýba alebo sa opakuje prvok "+id);
  }
- assert.match(html,/<script\b[^>]*src="app\.js\?v=91"[^>]*><\/script>/i);
+ assert.match(html,/<script\b[^>]*src="app\.js\?v=92"[^>]*><\/script>/i);
  assert.match(html,/<\/body>\s*<\/html>\s*$/i,"Neúplný koniec index.html");
  assert.match(readFileSync(new URL("../app.js",import.meta.url),"utf8"),/comparisonSize\s*:\s*3\b/);
 });
