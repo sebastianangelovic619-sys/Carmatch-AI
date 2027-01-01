@@ -7,6 +7,7 @@ import {
 
 import vm from "node:vm";
 
+// Public assets only.
 const assets = [
   "index.html",
   "style.css",
@@ -116,7 +117,9 @@ for (
     "https://local.invalid/"
   );
 
-  if (url.origin !== "https://local.invalid") {
+  if (
+    url.origin !== "https://local.invalid"
+  ) {
     continue;
   }
 
