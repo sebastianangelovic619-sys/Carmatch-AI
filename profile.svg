@@ -1,0 +1,16 @@
+<svg viewBox="0 0 460 190" fill="none" xmlns="http://www.w3.org/2000/svg">
+ <defs>
+  <linearGradient id="glass" x2=".35" y2="1"><stop stop-color="#83d8ff" stop-opacity=".42"/><stop offset="1" stop-color="#12334d" stop-opacity=".27"/></linearGradient>
+  <linearGradient id="paint" x2=".15" y2="1"><stop stop-color="#5aabdc" stop-opacity=".65"/><stop offset=".5" stop-color="#306b92" stop-opacity=".34"/><stop offset="1" stop-color="#102236" stop-opacity=".75"/></linearGradient>
+  <linearGradient id="edge"><stop stop-color="#3c7ba9"/><stop offset=".52" stop-color="#b3ebff"/><stop offset="1" stop-color="#5da2c5"/></linearGradient>
+  <g id="rim"><circle r="35" fill="#0b1828" stroke="#48779b"/><circle r="28" fill="#111f32" stroke="#a5daff" stroke-width="1.5"/><circle r="22" stroke="#5480a0"/><path id="spoke" d="M-3 -6 -10 -26 0 -12 7 -27 4 -4" fill="url(#edge)" opacity=".8"/><use href="#spoke" transform="rotate(72)"/><use href="#spoke" transform="rotate(144)"/><use href="#spoke" transform="rotate(216)"/><use href="#spoke" transform="rotate(288)"/><circle r="6" fill="#0c1e31" stroke="#93cbea"/></g>
+ </defs>
+ <g stroke="#6894ac" opacity=".23" stroke-width=".7"><path d="M10 166H460M24 128H452M110 64V184M362 62V184M52 32H443M28 75H443"/><circle cx="110" cy="130" r="44"/><circle cx="362" cy="130" r="44"/><path stroke-dasharray="4 5" d="M232 0V184M3 109H460M29 52H440"/></g>
+ <ellipse cx="233" cy="164" rx="210" ry="5" fill="#050e18" opacity=".65"/>
+ <g stroke="url(#edge)" stroke-linejoin="round"><path fill="url(#paint)" stroke-width="1.6" d="M23 130 21 112 31 98 Q66 80 143 73L208 40Q234 30 302 36Q325 38 374 60L424 68 420 75 429 92 430 127 413 136 402 137C405 71 319 71 321 138L151 141C153 75 68 76 69 139L27 138 18 134Z"/>
+ <path fill="url(#glass)" d="M158 74Q196 50 222 43Q247 36 295 41Q319 43 357 62L314 68Z"/>
+ <path d="M262 40 253 71 254 109 245 133M307 43 321 67 334 83 318 99 297 133 159 137 149 96 164 75M24 110Q60 92 98 91M135 94 312 77Q352 70 407 78M153 124Q218 127 313 103L294 126 158 135" opacity=".7"/>
+ <path fill="#cbf6ff" d="m31 100 48-10-19 10-27 4z"/><path fill="#ef998f" stroke="#f7a999" d="m421 80-44-3 31 8 15 1z"/>
+ <path stroke-width="2.8" d="m224 84 15-1m52-4 14-1"/><path fill="#081827" d="m180 74-8-7 12-2 8 4-2 5zM22 116l28-8-9 22-18-1zM408 120l20-10-2 14-16 5z"/></g>
+ <use href="#rim" x="110" y="130"/><use href="#rim" x="362" y="130"/>
+</svg>
