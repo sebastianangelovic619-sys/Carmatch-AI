@@ -1,69 +1,108 @@
-# CARMATCH AI v90
+# CARMATCH AI v92
 
-Pri nových autách je pole najazdených kilometrov vypnuté. Po prepnutí späť sa hodnota obnoví. Tlačidlo Vymazať obnoví predvolený režim a odstráni aj skryté hodnoty. ID požiadavky je v podrobnostiach vyhľadávania.
-Na úvodnej stránke vyber Nové autá alebo Jazdené autá. Predvolené sú nové. Prepínač má prednosť pred textom. Predvádzacie autá sa nezobrazujú. Bez požiadavky na karosériu môžu prejsť aj ponuky bez tohto údaja. Ak ju vyžaduješ v texte alebo vo filtri, ponuka ju musí doložiť.
+Táto verzia vychádza z projektu Carmatch-AI na GitHube, z vetvy `main` pri revízii `9a74d10`. Používa webovú stránku v slovenčine a angličtine, serverovú funkciu pre Vercel a pôvodný Supabase projekt. Nevyžaduje zmenu schémy databázy.
 
-## Ako sa vyberajú autá
+## Ako dostať v92 do projektu
 
-Pri odporúčanom poradí AI navrhuje modelové rady a môže zoradiť už overené ponuky. Plánovanie vidíš v logu ako aiPlan, úspešné zoradenie ako aiRanked. Hodnota aiConfigured potvrdzuje iba nastavenie. Pri výpadku AI ostávajú filtre a lokálne poradie. Priame zdroje fungujú nezávisle od kreditov Serper a Tavily.
+1. V repozitári vytvor novú vetvu z aktuálnej vetvy `main`. Ak pracuješ so ZIP súborom, rozbaľ ho a vlož **obsah** do koreňa tejto vetvy. Zachovaj priečinky `api`, `vendor`, `scripts` a `tests`. Nekopíruj jednotlivé kúsky backendu do HTML.
+2. Pri práci s Gitom môžeš namiesto rozbaľovania ZIP použiť priloženú záplatu. Ulož ju vedľa priečinka repozitára. Na čistej pracovnej kópii projektu spusti príkazy uvedené nižšie. Ak kontrola záplaty zlyhá, porovnaj medzitým zmenené súbory pred pokračovaním.
+3. Vercel má zostaviť projekt z jeho koreňa pomocou `npm run build` a sprístupniť priečinok `public`. Nastavenia sú v `vercel.json`. Nepoužívaj starý príkaz, ktorý kopíroval len tri súbory. Skontroluj aj prípadné vlastné nastavenie v projekte Vercel.
+4. Najprv over náhľad vetvy. V pätičke má byť v92. Na adrese `/api/search?health=1` má byť `backendVersion` rovné `v92-online`, `authConfigured` a `marketConfigValid` majú byť pravdivé. Tieto príznaky kontrolujú konfiguráciu. Pripojenie over reálnym vyhľadávaním v náhľade.
+5. Po kontrole porovnania a chýb zaraď rovnaký commit do produkcie. Ak vznikne problém, obnov posledné funkčné nasadenie a vráť príslušný commit.
 
-Skús „Chcem spoľahlivé rodinné SUV do 30k eur na každodenné jazdenie. Musí mať ISOFIX, ideálne aj vyhrievaný volant.“ Jazdenie neurčuje stav vozidla. Pri zapnutých alternatívach môže byť cena najviac o 10 % vyššia a výkon najviac o 10 % nižší. Pre prísne hranice vypni alternatívy. Spoľahlivosť a pohodlie si treba overiť osobne.
+```sh
+git switch -c carmatch-v92
+git apply --check ../CARMATCH_v92_9a74d10.patch
+git apply ../CARMATCH_v92_9a74d10.patch
+npm run build
+git status --short
+```
 
-Položky výbavy sa overujú pri konkrétnej ponuke. Dodávateľ môže pridať pole equipment so zoznamom potvrdených názvov. Rozpoznávajú sa ISOFIX, adaptívny tempomat, vyhrievané sedadlá, vyhrievaný volant, cúvacia kamera, parkovacie senzory, Apple CarPlay, Android Auto, ťažné zariadenie, sledovanie mŕtveho uhla, panoramatická strecha a automatická klimatizácia. Pre povinné položky použi „musí mať“, pre želané „ideálne“. Ostatné funkcie môžu ovplyvniť návrh AI, ich prítomnosť systém nezaručí.
+Skontroluj zoznam zmien. Do repozitára nepatria lokálne súbory s heslami ani premennými prostredia. Pri použití ZIP súboru nepridávaj súčasne záplatu.
 
-## Nasadenie z v89
+## Nastavenie
 
-1. Rozbaľ ZIP do samostatného priečinka. V testovacej vetve GitHubu prenes jeho obsah do koreňa projektu. Zachovaj cesty a malé písmená. Nahraj súbory naraz, aby sa na krátku dobu nespúšťali rozdielne verzie. Pôvodný commit si ponechaj na prípadný návrat.
-2. Nahraj celý obsah balíka spolu vrátane style.css a tests/market.mjs. Pri kopírovaní po častiach vlož všetky časti rovnakého súboru za sebou do jednej cesty.
-3. Na automatické kontroly pri zostavení prenes aj package.json a tests/market.mjs spolu. Nové package.json potrebuje testy. Súbor vercel.json v balíku používa príkaz npm run check a následne vytvorí public s index.html, app.js a style.css. Serverový súbor musí zostať v api/search.js. Priečinok public sa vytvára pri zostavení. Ak už máš totožné nastavenie z v89, ponechaj ho.
-4. Najprv skontroluj Vercel Preview. V pätičke má byť v90 a na /api/search?health=1 musí byť backendVersion s hodnotou v90-online. V Preview sa denný limit neuplatňuje. Zdroje, ktoré chceš skúšať, musia mať nastavené premenné aj v Preview. Po úspešnej skúške môžeš nasadiť rovnaký commit do produkcie. Pri neočakávanom probléme obnov posledné funkčné nasadenie a vráť príslušný commit.
-
-## Nastavenia vo Verceli
-
-| Premenná | Úloha |
+| Premenná na serveri | Použitie |
 | --- | --- |
-| SUPABASE_URL a SUPABASE_ANON_KEY alebo SUPABASE_PUBLISHABLE_KEY | Rovnaký Supabase projekt ako v index.html. Zachovaj anonymné prihlásenie a existujúce RPC pre odpočet a vrátenie pokusu. Balík nič nemení v databáze. |
-| CARMATCH_STOCK=1 | Slovenský skladový prehľad a detaily ponúk. |
-| CARMATCH_ADS=1 | Priame inzertné zdroje vrátane Autobazar.EU a AutoPalace. |
-| CARMATCH_DEALER_PHOTOS=1 | Doplnková kontrola galérie Fordu. Hodnota 0 ju vypne. |
-| CARMATCH_AUTOPALACE=1 | Doplnkový priamy zdroj pri podporovaných karosériách. Hodnota 0 ho vypne. |
-| CARMATCH_WEB_LOOKUP=0 | Voliteľné dočasné vypnutie Serper a Tavily, napríklad do obnovy kreditu. Priame zdroje zostávajú aktívne. |
-| CARMATCH_WEB_LOOKUP=1 | Zapína doplnkové hľadanie odkazov s kľúčom SERPER_API_KEY alebo TAVILY_API_KEY. Nevytvára kredit. |
-| CARMATCH_AI=1 | Voliteľné plánovanie a radenie s GROQ_API_KEY alebo OPENROUTER_API_KEY. Služba nesmie vymýšľať údaje vozidla. |
-| UPSTASH_REDIS_REST_URL a UPSTASH_REDIS_REST_TOKEN | Voliteľná zdieľaná pamäť a obmedzenie požiadaviek medzi inštanciami. Bez Redis platí prestávka iba pre danú bežiacu inštanciu. |
-| CARMATCH_FEED_URL | Voliteľný HTTPS zdroj priamo od predajcu. Formát JSON s asOf v tvare YYYY-MM-DD a s poľom cars. Príklad dátovej štruktúry je v scripts/load.mjs. Testovacie adresy nepoužívaj v produkcii. |
+| SUPABASE_URL | Adresa existujúceho projektu cez HTTPS. |
+| SUPABASE_PUBLISHABLE_KEY alebo SUPABASE_ANON_KEY | Verejný kľúč toho istého projektu. Zostavenie z neho vytvorí verejnú konfiguráciu. |
+| CARMATCH_STOCK a CARMATCH_ADS | Slovenský skladový prehľad a priame inzertné zdroje. Hodnota 0 danú skupinu vypne. |
+| CARMATCH_AUTOPALACE, CARMATCH_DEALER_PHOTOS a CARMATCH_PORSCHE | Prepínače ďalších zdrojov. Hodnota 0 daný zdroj vypne. |
+| CARMATCH_FEED_URL alebo CARMATCH_FEED_URLS | Jedna HTTPS adresa alebo JSON pole adries s cenami v EUR pre EÚ. Najviac štyri zdroje spolu. |
+| CARMATCH_MARKETS_JSON | Voliteľné samostatné trhy opísané nižšie. |
+| CARMATCH_AI | Hodnota 1 povoľuje plánovanie a zoradenie s GROQ_API_KEY alebo OPENROUTER_API_KEY pre pôvodný výber SK a EÚ. |
+| CARMATCH_WEB_LOOKUP | Hodnota 1 povoľuje dohľadávanie s SERPER_API_KEY alebo TAVILY_API_KEY pre pôvodný výber. |
+| UPSTASH_REDIS_REST_URL a UPSTASH_REDIS_REST_TOKEN | Zdieľaná pamäť a obmedzenie požiadaviek naprieč serverovými inštanciami. Bez Redis aplikácia používa lokálnu pamäť jednotlivých inštancií. |
 
-Nové nastavenia sa majú použiť pri novom nasadení. Prechod z v89 nevyžaduje povinne žiadny nový kľúč. Verejný kľúč Supabase v index.html ponechaj pre rovnaký projekt. Tajné kľúče patria len na server. Zapnuté externé služby môžu spracovať časť zadania a účtovať poplatky. Pre stabilnejšie pokrytie uprednostni pravidelne aktualizovaný zdroj s ID, cenou s DPH, VIN alebo jednoznačnou identitou, karosériou, výkonom a povolenými fotografiami od predajcu.
+Zachovaj anonymné prihlásenie v Supabase a doterajšie funkcie pre odpočet a vrátenie vyhľadávania. Pre odpočet server podporuje `increment_search`, `consume_search` alebo `use_search`. Pre vrátenie podporuje `refund_search`, `refund_search_usage` alebo `decrement_search`. Over, že databáza kontroluje identitu a limit na serveri a že vrátenie potvrdí napríklad hodnotou `{"refunded":true}`. Pri chýbajúcom potvrdení rozhranie upozorní používateľa. Bez prístupu k databáze nemožno overiť súbežné transakcie a oprávnenia RPC.
 
-## Kontrola po aktualizácii
+V súbore `config.js` sú pôvodné verejné údaje webu. Pri nastavení premenných Vercelu použije zostavenie nakonfigurovaný verejný kľúč. Prístupové kľúče AI, Redis a služieb pre vyhľadávanie ponechaj výhradne na serveri. Do verejného kľúča nepatrí `service_role` ani `sb_secret_`. Pri vlastnej doméne Supabase doplň jej presný pôvod do pravidla `connect-src` vo `vercel.json`.
 
-Do formulára bez ďalších filtrov napíš „Chcem nový športový kabriolet na víkendy, s výkonom nad 150 koní a kvalitným motorom do 50000 eur“. Slovo „kvalitný“ nie je overiteľný technický údaj. V skúške sa rozpoznal nový kabriolet, rozpočet 50 000 € a minimum 110,33 kW po prepočte metrických koní na dve desatinné miesta.
+## Krajiny, jazyky a ceny
 
-- Pri vypnutých alternatívach nesmie prejsť ponuka nad 50 000 € ani kupé. Má zmysel aj prázdny výsledok s vysvetlením.
-- Pri zapnutých alternatívach sa pri vyššej cene alebo nižšom výkone ukáže rozdiel. Karoséria, stav, konkrétny model a ostatné povinné kritériá zostávajú v platnosti. Ponuka s jedným chýbajúcim podporovaným údajom z voľného textu môže byť dostupná po samostatnom kliknutí. Známy nesúlad sa tým neobíde. Chýbajúca karoséria do tohto náhľadu nepatrí.
-- Návrh na jazdené vozidlá spúšťa nové vyhľadávanie až po kliknutí. Opätovné načítanie fotiek po ich výpadku používa pôvodnú odpoveď bez ďalšej požiadavky na vyhľadávanie, pokiaľ je ešte k dispozícii v pamäti prehliadača.
-- V produkcii pri menej než troch presných výsledkoch server žiada vrátenie pokusu. V rozhraní sleduj potvrdenie a v logu refunded. Ak server vrátil tri úplné výsledky, ale až mobil zlyhal pri sťahovaní fotiek, server nevie tento stav automaticky vyhodnotiť. Ďalší pokus o načítanie fotiek je preto oddelený od nového hľadania.
-- V nastaveniach projektu ponechaj pôvodné RPC increment_search, consume_search alebo use_search a refund_search, refund_search_usage alebo decrement_search podľa existujúcej schémy. Ak dostaneš REFUND_UNCONFIRMED, skontroluj odpoveď databázovej funkcie.
+- Predvolený výber Slovensko a EÚ zahŕňa dostupné ponuky v eurách. Výber Slovensko prijíma iba slovenské ponuky. Samotné geografické pokrytie závisí od dostupných zdrojov a ich ponuky.
+- Prehliadače s jazykom slovenčina alebo čeština začínajú v slovenčine. Ostatné začínajú v angličtine. Jazyk sa dá prepnúť bez nového vyhľadávania. Rozhranie si ho zapamätá, ak je povolené miestne úložisko.
+- Rozpoznávanie anglického textu podporuje bežné pokyny pre cenu, karosériu, počet miest, pohon, výkon a vybrané položky výbavy. Presné hranice zadaj do filtrov. Technické jednotky zostávajú metrické. Text predajcu môže zostať v pôvodnom jazyku. Ponuky vyžadujú názov značky a modelu v latinke alebo s číslicami.
+- Pri zmene meny sa vymažú cenové filtre. Rozpočet vo voľnom texte treba skontrolovať. Sumy sa neprepočítavajú a nezahŕňajú dodatočné náklady na dovoz.
+- Nový trh používa výlučne svoj nakonfigurovaný zdroj a lokálne radenie. Chybný alebo nedostupný zdroj neaktivuje náhradné výsledky z inej krajiny. Prepínač krajiny signalizuje konfiguráciu zdroja, nie záruku dostupnosti áut.
 
-## Ako čítať záznamy
+Príklad hodnoty pre `CARMATCH_MARKETS_JSON` používa ukážkové adresy. Nahraď ich adresami dohodnutými s dodávateľmi. Krajinu zo zoznamu vynechaj, kým nemáš jej reálne údaje a fotografie s povolením na zobrazenie.
 
-Zadaj do Vercel Logs krátke ID z obrazovky výsledkov a vyhľadaj príslušný záznam CARMATCH v90.
+```json
+[
+  {"country":"US","currency":"USD","feed":"https://dealer.example/inventory/us"},
+  {"country":"GB","currency":"GBP","feed":"https://dealer.example/inventory/gb"}
+]
+```
 
-| Pole | Význam |
+Jeden záznam prepája dvojpísmenový kód krajiny, trojpísmenový kód meny a adresu zdroja. Kódy SK a EU sú rezervované. Verzia podporuje meny s najviac dvoma desatinnými miestami. Pre JPY sa vyžaduje celé číslo. Pri samostatnom trhu sa musia pole krajiny i mena na vozidle presne zhodovať s nastavením zdroja.
+
+### Štruktúra zdroja
+
+Nasleduje ukážka jednej ponuky. Dátum `asOf` vymeň pri každom vydaní za skutočný dátum aktualizácie. Server kontroluje dátum voči UTC, prijíma údaje mladšie než 48 hodín, najviac 5 000 záznamov a 5 000 000 bajtov v jednom zdroji. Príklad s fiktívnymi údajmi nepatrí do produkcie.
+
+```json
+{
+  "asOf":"2027-01-01",
+  "cars":[{
+    "listingId":"EX-100", "market":"US", "currency":"USD",
+    "brand":"Example", "model":"Series A", "trim":"Comfort",
+    "condition":"used", "stock":true, "available":true,
+    "priceAmount":28500, "finalPrice":true, "seller":"Example Motors",
+    "powerKw":165, "body":"SUV", "seats":7, "fuel":"Petrol",
+    "transmission":"Automatic", "drivetrain":"AWD",
+    "productionYear":2025, "mileageKm":18000, "equipment":["ISOFIX"],
+    "priceSource":"https://dealer.example/offer/EX-100",
+    "photoSource":"https://dealer.example/offer/EX-100",
+    "photoScope":"vehicle",
+    "image":"https://dealer.example/photos/EX-100/front.webp"
+  }]
+}
+```
+
+Použi konečnú cenu konkrétneho auta. Pôvodný formát `priceEUR` zostáva podporovaný výhradne pri eurách. Pri nových autách v pôvodnom európskom zdroji sa vyžaduje `vatIncluded: true`. Pri jazdených autách musí byť uvedený rok výroby aj nájazd. Zdroj fotky a zdroj ceny musia byť tou istou stránkou konkrétneho auta. Dodávateľ môže pridať pole `photos` s ďalšími zábermi vozidla.
+
+## Fungovanie a obmedzenia
+
+Web vyžaduje tri ponuky s načítanými fotografiami. Môže porovnať aj odlišné verzie jedného modelu. Najviac šesť záložných ponúk pokryje výpadky fotiek. Aplikácia kontroluje väzbu fotografie na inzerát a minimálne rozmery 320 × 160. Obsah snímky vizuálne nerozpoznáva. Nesprávne označený obrázok u predajcu môže prejsť.
+
+Výber nových alebo jazdených vozidiel má prednosť pred opisom, predvádzacie autá sa na webe nezobrazujú. Pri povolených alternatívach môže byť cena do 10 % nad rozpočtom a výkon do 10 % pod minimom. Ostatné povinné filtre ostávajú zachované. AI nemôže pridať vlastné auto ani cenu.
+
+Vyhľadávanie zdieľa súbežné totožné výpočty v rámci jednej inštancie. Prihlásenie, odpočet, pokus o vrátenie a ID požiadavky zostávajú samostatné. Získavanie automobilových zdrojov má spoločný časový rozpočet 10,5 sekundy. Overenie účtu, databáza, prípadné radenie AI a stiahnutie fotiek zaberú ďalší čas. Pri dočasnom výpadku môže byť označená posledná známa cena z predchádzajúcich 24 hodín.
+
+V produkcii platí na bezplatnom účte päť vyhľadávaní za deň podľa databázového počítadla. Ak server nedodá tri presné čerstvé výsledky s výkonom a fotkami, požiada o vrátenie pokusu. Ak prehliadač nedokáže stiahnuť fotografie až po úspešnej odpovedi servera, automatické vrátenie nie je zaručené. Päť minút možno zopakovať načítanie fotiek bez ďalšieho vyhľadávania. V režime Vercel Preview sa denná kvóta neuplatňuje. Platené externé služby môžu aj tam spotrebovať kredit.
+
+## Overenie
+
+Na zostavenie použi Node.js 24. Supabase JS 2.121.0 je súčasťou balíka spolu s licenciou. Projekt nemá ďalšie povinné npm závislosti.
+
+| Príkaz | Kontrola |
 | --- | --- |
-| providers | credits znamená hlásenie o kredite Serper. Pri Tavily 432 sa rozlišuje plan_limit, key_limit, workspace_limit a neurčený usage_limit. Surová odpoveď ani kľúč sa nelogujú. |
-| paused, daily_cap | Zdroj má dočasnú prestávku alebo aplikácia dosiahla vlastný limit. Pri vyčerpaní kreditu Serper alebo 432 od Tavily trvá prestávka hodinu. Následne je možný ďalší pokus. |
-| webMode | disabled znamená vypnuté dohľadávanie, direct_sufficient znamená, že včas prišli tri čerstvé presné výsledky. lookup znamená, že aplikácia použila cestu cez vyhľadávače alebo ich vyrovnávaciu pamäť. |
-| portal a direct | Počet nájdených odkazov, kontrolovaných detailov, rozpoznaných záznamov a záznamov s fotkou. Pri výpadku alebo zmene šablóny tieto polia pomôžu určiť, v ktorom kroku nastal problém. |
-| dealerPhotos a linkedPhotos | Kontrola externej galérie Fordu a dodatočné spojenie fotky so správnym skladovým detailom. Hodnota verified potvrdzuje väzbu na záznam. Stiahnutie a rozmery kontroluje až prehliadač. |
-| breakdown | Prvá zistená príčina vyradenia pri každej prijatej ponuke. noPhoto nevylučuje ďalší problém. unknownBody označuje chýbajúcu alebo rozpornú karosériu. wrongBody označuje iný typ. |
-| attempts, validated, withPhotos | Počty kontrolovaných skladových detailov, uznaných skladových záznamov a prijatých ponúk s priradenou fotkou zo všetkých zdrojov. |
-| hits, exact, refunded | Počet vrátených kariet, počet presných zhôd a potvrdenie o vrátení pokusu. |
+| `npm run build` | Syntax, 101 automatických testov a vytvorenie verejných súborov |
+| `npm run load` | 4 800 požiadaviek od 2 400 simulovaných účtov, po 40 naraz, šesť rozpočtov a dve karosérie |
+| `npm run load:varied` | 24 požiadaviek s rôznymi filtrami nad 1 200 simulovanými ponukami |
+| `npm run browser` | Skúška webu v Chromiu cez Python Playwright, vyžaduje lokálnu inštaláciu Playwrightu a Chromium. Cestu k vlastnému Chromiu možno zadať v CHROMIUM_PATH. |
 
-webSearchConfigured a aiConfigured na /api/search?health=1 potvrdzujú zapnutie a prítomnosť aspoň jedného kľúča pre danú skupinu. Skutočnú dostupnosť a limity overuje až konkrétna požiadavka. Stav služieb skontroluj na [Serper](https://serper.dev/) a [Tavily](https://app.tavily.com/). [Dokumentácia Tavily](https://docs.tavily.com/documentation/platform/managing-organizations) vysvetľuje aj limity pracovných priestorov.
+Skúšky používajú simulované služby. Nepotvrdzujú odozvu živých predajcov ani kapacitu nasadenia na Verceli. V náhľade over oba režimy vrátane dotazu „Rodinné SUV do 70 000 € pre 7 osôb nad 150 kW“. Pri menej než troch ponukách skontroluj vysvetlenie. V produkcii skontroluj aj zostatok a vrátenie pokusu na kontrolnom účte.
 
-## Lokálne testy
-
-Balík bol overený v Node.js 24. Príkaz npm run check kontroluje syntax a spustí 74 testov so simulovanými službami. Na podrobný výpis použi node --test tests/market.mjs. Príkaz npm run load preverí 4 800 simulovaných požiadaviek od 2 400 účtov v skupinách po 40. Ide o lokálnu skúšku logiky a pamäte. Výsledok neurčuje kapacitu Vercelu ani dostupnosť predajcov.
-
-Kontrola galérie Fordu porovnáva odkaz z ponuky, VIN, názov, model, predajcu, cenu, výkon, karosériu a dostupnosť. Prijíma iba súbory uvedené v galérii daného produktu. Pre iné portály platia ich vlastné kontroly. Aplikácia nepoužíva generované fotografie a nevykonáva automatickú vizuálnu kontrolu obsahu snímok. Zmena stránky, neúplné údaje, blokovanie externých fotiek alebo nedostatok vozidiel môžu obmedziť počet výsledkov. Pred kúpou over cenu a výbavu v pôvodnom inzeráte.
+Podľa ID z podrobností vyhľadávania nájdeš v logoch `CARMATCH v92` trh, dĺžku požiadavky, počty ponúk a dôvody vyradenia. Sleduj `deadline`, `providers`, `breakdown`, `exact` a `refunded`. Pred rozšírením na ďalšie krajiny zmeraj reálne časy vrátane fotiek, dostupnosť troch presných ponúk a náklady na vyhľadávanie pre každú krajinu.
